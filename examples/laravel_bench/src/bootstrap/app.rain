@@ -1,0 +1,25 @@
+module App
+
+import rain_web.Web
+import routes.ApiRoutes
+import routes.WebRoutes
+
+pub fn app_key() -> [u8; 32] {
+    return [
+        0x72, 0x61, 0x69, 0x6e, 0x2d, 0x6c, 0x61, 0x72,
+        0x61, 0x76, 0x65, 0x6c, 0x2d, 0x62, 0x65, 0x6e,
+        0x63, 0x68, 0x2d, 0x6b, 0x65, 0x79, 0x2d, 0x32,
+        0x30, 0x32, 0x36, 0x2d, 0x30, 0x31, 0x33, 0x21
+    ]
+}
+
+pub fn config(db_path: Bytes) -> AppConfig {
+    return Web.default_config("RainWeb", "0.1.0", db_path, app_key())
+}
+
+pub fn build_router() -> Result(Router, WebError) {
+    var rt = try Web.new_router()
+    try ApiRoutes.register(inout rt)
+    try WebRoutes.register(inout rt)
+    return ok(rt)
+}

@@ -1,0 +1,20 @@
+[package]
+name = "laravel-rust-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+laravel-rust = { git = "https://github.com/laravel/rust-framework.git", rev = "8b586744f086862b6af4f54a32d15e9245422e7f", default-features = false, features = ["inertia", "database-sqlite"] }
+mimalloc = "0.1"
+axum = "0.8"
+base64 = "0.23"
+http = "1"
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+strip = true

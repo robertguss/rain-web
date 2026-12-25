@@ -1,0 +1,40 @@
+module ApiRoutes
+
+import rain_web.Web
+import handlers.Articles
+import handlers.Dashboard
+
+pub fn register(route: inout Router) -> Result(Unit, WebError) {
+    Web.set_group(inout route, "/api", RouteGroup.Api)
+    var i = 0
+    while i < 50 {
+        var base = try buf_new(32) else WebError.Oom
+        try buf_append_slice(inout base, str_slice("/v1/resource")) else WebError.Oom
+        try buf_append_int(inout base, i) else WebError.Oom
+        let bsl = try buf_slice(read base, 0, buf_len(read base)) else WebError.Oom
+        let r_get = try bytes_from_slice(bsl) else WebError.Oom
+        let r_post = try bytes_from_slice(bsl) else WebError.Oom
+        _ = try Web.get(inout route, take r_get, Dashboard.noop)
+        _ = try Web.post(inout route, take r_post, Dashboard.noop)
+        try buf_append_slice(inout base, str_slice("/{id}")) else WebError.Oom
+        let isl = try buf_slice(read base, 0, buf_len(read base)) else WebError.Oom
+        let r_show = try bytes_from_slice(isl) else WebError.Oom
+        let show_idx = try Web.get(inout route, take r_show, Dashboard.noop)
+        try Web.where_param(inout route, show_idx, "id", ParamConstraint.Number)
+        i = i +% 1
+    }
+    let ping_idx = try Web.get(inout route, "/ping", Dashboard.ping)
+    try Web.name_route(inout route, ping_idx, "api.ping")
+    let org_idx = try Web.get(inout route, "/orgs/{org}/articles/{article}", Articles.org_article)
+    try Web.where_param(inout route, org_idx, "article", ParamConstraint.Number)
+    let list_idx = try Web.get(inout route, "/articles", Articles.index)
+    try Web.name_route(inout route, list_idx, "articles.index")
+    let show_idx = try Web.get(inout route, "/articles/{article}", Articles.show)
+    try Web.where_param(inout route, show_idx, "article", ParamConstraint.Number)
+    try Web.name_route(inout route, show_idx, "articles.show")
+    _ = try Web.post(inout route, "/articles", Articles.store)
+    _ = try Web.get(inout route, "/articles-page", Articles.paginate)
+    _ = try Web.post(inout route, "/validate-form", Articles.validate_form)
+    Web.reset_group(inout route)
+    return ok(())
+}

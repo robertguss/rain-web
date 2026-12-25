@@ -1,0 +1,883 @@
+module Web
+
+import std.Http
+import std.Json
+import std.Str
+import std.Url
+import rain_sqlite.Sqlite
+import rain_crypto.Vault
+
+derive(Eq, Clone)
+pub enum WebError {
+    NotFound,
+    MethodNotAllowed,
+    Unauthorized,
+    Forbidden,
+    CsrfMismatch,
+    ValidationFailed,
+    BadRequest,
+    Database(Int),
+    Crypto(Int),
+    Internal(Int),
+    Oom
+}
+
+derive(Eq, Clone)
+pub enum RouteGroup {
+    Bare,
+    Api,
+    Web
+}
+
+derive(Eq, Clone)
+pub enum ParamConstraint {
+    Any,
+    Number,
+    AlphaDash
+}
+
+pub struct CorsConfig {
+    enabled: Bool,
+    allowed_origin: Bytes,
+    allowed_methods: Bytes,
+    allowed_headers: Bytes,
+    max_age: Bytes
+}
+
+pub struct AppConfig {
+    name: Bytes,
+    version: Bytes,
+    inertia_version: Bytes,
+    db_path: Bytes,
+    app_key: [u8; 32],
+    production: Bool,
+    security_headers: Bool,
+    csrf_enabled: Bool,
+    cors: CorsConfig
+}
+
+pub struct Request {
+    method: Bytes,
+    target: Bytes,
+    path: Bytes,
+    query: Bytes,
+    headers_block: Bytes,
+    body: Bytes,
+    params: Map(Bytes, Bytes),
+    cookies: Map(Bytes, Bytes),
+    session: Map(Bytes, Bytes),
+    session_dirty: Bool,
+    auth_user_id: Int,
+    csrf_token: Bytes,
+    is_inertia: Bool,
+    inertia_version: Bytes
+}
+
+pub struct Response {
+    status: Int,
+    content_type: Bytes,
+    headers: List(HttpHeader),
+    body: ByteBuf
+}
+
+pub value struct WriteTicket {
+    next: Int,
+    serving: Int
+}
+
+pub fn new_write_ticket() -> WriteTicket {
+    return WriteTicket { next: 0, serving: 0 }
+}
+
+pub struct RouteSeg {
+    is_param: Bool,
+    text: Bytes,
+    constraint: ParamConstraint
+}
+
+pub struct RouteDef {
+    method: Bytes,
+    group: RouteGroup,
+    pattern: Bytes,
+    name: Bytes,
+    is_static: Bool,
+    segs: List(RouteSeg),
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+}
+
+pub struct TrieNode {
+    children: Map(Bytes, Int),
+    param_child: Int,
+    param_name: Bytes,
+    param_constraint: ParamConstraint,
+    get_idx: Int,
+    post_idx: Int,
+    put_idx: Int,
+    delete_idx: Int
+}
+
+pub struct Router {
+    routes: List(RouteDef),
+    trie: List(TrieNode),
+    static_get: Map(Bytes, Int),
+    static_post: Map(Bytes, Int),
+    static_put: Map(Bytes, Int),
+    static_delete: Map(Bytes, Int),
+    named_index: Map(Bytes, Int),
+    prefix: Bytes,
+    group: RouteGroup,
+    has_fallback: Bool,
+    fallback_handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+}
+
+pub value struct RouteMatch {
+    found: Bool,
+    route_idx: Int
+}
+
+pub fn default_fallback(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    return abort_json(404, str_slice("Not Found"))
+}
+
+pub fn default_cors() -> CorsConfig {
+    return CorsConfig { enabled: true, allowed_origin: "*", allowed_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS", allowed_headers: "Content-Type, Authorization, X-Requested-With, X-CSRF-TOKEN, X-Inertia, X-Inertia-Version", max_age: "600" }
+}
+
+pub fn default_config(name: Bytes, version: Bytes, db_path: Bytes, app_key: [u8; 32]) -> AppConfig {
+    return AppConfig { name: name, version: version, inertia_version: "1", db_path: db_path, app_key: app_key, production: true, security_headers: true, csrf_enabled: true, cors: default_cors() }
+}
+
+fn new_trie_node() -> Result(TrieNode, WebError) {
+    let ch = try map_new(Bytes, Int, 4) else WebError.Oom
+    return ok(TrieNode { children: ch, param_child: -1, param_name: "", param_constraint: ParamConstraint.Any, get_idx: -1, post_idx: -1, put_idx: -1, delete_idx: -1 })
+}
+
+pub fn new_router() -> Result(Router, WebError) {
+    let routes = try list_new(RouteDef, 128) else WebError.Oom
+    var trie = try list_new(TrieNode, 128) else WebError.Oom
+    let root = try new_trie_node()
+    _ = try list_push(inout trie, take root) else WebError.Oom
+    let sget = try map_new(Bytes, Int, 128) else WebError.Oom
+    let spost = try map_new(Bytes, Int, 128) else WebError.Oom
+    let sput = try map_new(Bytes, Int, 16) else WebError.Oom
+    let sdel = try map_new(Bytes, Int, 16) else WebError.Oom
+    let nidx = try map_new(Bytes, Int, 32) else WebError.Oom
+    return ok(Router { routes: routes, trie: trie, static_get: sget, static_post: spost, static_put: sput, static_delete: sdel, named_index: nidx, prefix: "", group: RouteGroup.Bare, has_fallback: false, fallback_handler: default_fallback })
+}
+
+pub fn set_group(rt: inout Router, prefix: Bytes, group: RouteGroup) -> Unit {
+    rt.prefix = prefix
+    rt.group = group
+}
+
+pub fn reset_group(rt: inout Router) -> Unit {
+    rt.prefix = ""
+    rt.group = RouteGroup.Bare
+}
+
+pub fn set_fallback(
+    rt: inout Router,
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+) -> Unit {
+    rt.has_fallback = true
+    rt.fallback_handler = handler
+}
+
+fn ssub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+fn join_prefix(prefix: read Bytes, path: read Bytes) -> Result(Bytes, WebError) {
+    let plen = bytes_len(read prefix)
+    if plen == 0 {
+        let copy = try bytes_clone(read path) else WebError.Oom
+        return ok(copy)
+    }
+    var out = try buf_new(plen +% bytes_len(read path) +% 2) else WebError.Oom
+    try buf_append_bytes(inout out, read prefix) else WebError.Oom
+    let p_sl = try bytes_slice(read path, 0, bytes_len(read path)) else WebError.Oom
+    if slice_len(p_sl) > 0 and p_sl[0] != '/' {
+        try buf_push_byte(inout out, '/') else WebError.Oom
+    }
+    if not (slice_len(p_sl) == 1 and p_sl[0] == '/' and plen > 0) {
+        try buf_append_slice(inout out, p_sl) else WebError.Oom
+    }
+    let sl = try buf_slice(read out, 0, buf_len(read out)) else WebError.Oom
+    let res = try bytes_from_slice(sl) else WebError.Oom
+    return ok(res)
+}
+
+fn parse_pattern_segs(pattern: read Bytes) -> Result(List(RouteSeg), WebError) {
+    var segs = try list_new(RouteSeg, 8) else WebError.Oom
+    let sl = try bytes_slice(read pattern, 0, bytes_len(read pattern)) else WebError.Oom
+    let n = slice_len(sl)
+    var i = 0
+    while i >= 0 and i < n {
+        while i >= 0 and i < n and sl[i] == '/' {
+            i = i +% 1
+        }
+        if i < 0 or i >= n {
+            break
+        }
+        let start = i
+        while i >= 0 and i < n and sl[i] != '/' {
+            i = i +% 1
+        }
+        let seg_len = i -% start
+        let last_idx = i -% 1
+        let is_braced = seg_len >= 3 and start >= 0 and start < n and last_idx >= 0 and last_idx < n and sl[start] == '{' and sl[last_idx] == '}'
+        if is_braced {
+            let inner = ssub(sl, start +% 1, last_idx)
+            let name = try bytes_from_slice(inner) else WebError.Oom
+            _ = try list_push(inout segs, RouteSeg { is_param: true, text: name, constraint: ParamConstraint.Any }) else WebError.Oom
+        } else {
+            let lit = ssub(sl, start, i)
+            let text = try bytes_from_slice(lit) else WebError.Oom
+            _ = try list_push(inout segs, RouteSeg { is_param: false, text: text, constraint: ParamConstraint.Any }) else WebError.Oom
+        }
+    }
+    return ok(segs)
+}
+
+fn segs_are_static(segs: read List(RouteSeg)) -> Bool {
+    for seg in read segs {
+        if seg.is_param {
+            return false
+        }
+    }
+    return true
+}
+
+fn trie_child_lookup(trie: read List(TrieNode), node_idx: Int, seg: read Bytes) -> Int {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        match map_get(read trie[node_idx].children, read seg) {
+            ok(next) => {
+                return next
+            }
+            err(_) => {
+                return -1
+            }
+        }
+    }
+    return -1
+}
+
+fn trie_child_lookup_slice[r](trie: read List(TrieNode), node_idx: Int, seg: Slice(r)) -> Int {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        match map_get_slice(read trie[node_idx].children, seg) {
+            ok(next) => {
+                return next
+            }
+            err(_) => {
+                return -1
+            }
+        }
+    }
+    return -1
+}
+
+fn trie_set_child(trie: inout List(TrieNode), node_idx: Int, seg: read Bytes, child_idx: Int) -> Result(Unit, WebError) {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        _ = try map_put(inout trie[node_idx].children, read seg, child_idx) else WebError.Oom
+    }
+    return ok(())
+}
+
+fn trie_get_param_child(trie: read List(TrieNode), node_idx: Int) -> Int {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        return trie[node_idx].param_child
+    }
+    return -1
+}
+
+fn trie_set_param_child(
+    trie: inout List(TrieNode),
+    node_idx: Int,
+    child_idx: Int,
+    pname: Bytes,
+    c: ParamConstraint
+) -> Unit {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        trie[node_idx].param_child = child_idx
+        trie[node_idx].param_name = pname
+        trie[node_idx].param_constraint = c
+    }
+}
+
+fn trie_set_handler_idx(trie: inout List(TrieNode), node_idx: Int, method: read Bytes, route_idx: Int) -> Unit {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        if bytes_eq(read method, "GET") {
+            trie[node_idx].get_idx = route_idx
+        } else if bytes_eq(read method, "POST") {
+            trie[node_idx].post_idx = route_idx
+        } else if bytes_eq(read method, "PUT") {
+            trie[node_idx].put_idx = route_idx
+        } else if bytes_eq(read method, "DELETE") {
+            trie[node_idx].delete_idx = route_idx
+        }
+    }
+}
+
+fn trie_get_handler_idx(trie: read List(TrieNode), node_idx: Int, method: read Bytes) -> Int {
+    if node_idx >= 0 and node_idx < list_len(read trie) {
+        if bytes_eq(read method, "GET") {
+            return trie[node_idx].get_idx
+        } else if bytes_eq(read method, "POST") {
+            return trie[node_idx].post_idx
+        } else if bytes_eq(read method, "PUT") {
+            return trie[node_idx].put_idx
+        } else if bytes_eq(read method, "DELETE") {
+            return trie[node_idx].delete_idx
+        }
+    }
+    return -1
+}
+
+fn trie_insert(
+    trie: inout List(TrieNode),
+    segs: read List(RouteSeg),
+    method: read Bytes,
+    route_idx: Int
+) -> Result(Unit, WebError) {
+    var cur = 0
+    for seg in read segs {
+        if seg.is_param {
+            let pc = trie_get_param_child(read trie, cur)
+            if pc >= 0 {
+                cur = pc
+            } else {
+                let next_idx = list_len(read trie)
+                let nn = try new_trie_node()
+                _ = try list_push(inout trie, take nn) else WebError.Oom
+                let pcopy = try bytes_clone(read seg.text) else WebError.Oom
+                trie_set_param_child(inout trie, cur, next_idx, take pcopy, seg.constraint)
+                cur = next_idx
+            }
+        } else {
+            let next = trie_child_lookup(read trie, cur, read seg.text)
+            if next >= 0 {
+                cur = next
+            } else {
+                let next_idx = list_len(read trie)
+                let nn = try new_trie_node()
+                _ = try list_push(inout trie, take nn) else WebError.Oom
+                try trie_set_child(inout trie, cur, read seg.text, next_idx)
+                cur = next_idx
+            }
+        }
+    }
+    trie_set_handler_idx(inout trie, cur, read method, route_idx)
+    return ok(())
+}
+
+fn trie_update_constraint(
+    trie: inout List(TrieNode),
+    segs: read List(RouteSeg),
+    param_name: read Bytes,
+    constraint: ParamConstraint
+) -> Unit {
+    var cur = 0
+    for seg in read segs {
+        if seg.is_param {
+            if cur >= 0 and cur < list_len(read trie) {
+                if bytes_eq(read trie[cur].param_name, read param_name) {
+                    trie[cur].param_constraint = constraint
+                }
+                cur = trie[cur].param_child
+            } else {
+                return ()
+            }
+        } else {
+            let next = trie_child_lookup(read trie, cur, read seg.text)
+            if next < 0 {
+                return ()
+            }
+            cur = next
+        }
+    }
+}
+
+pub fn add_route(
+    rt: inout Router,
+    method: Bytes,
+    path: Bytes,
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+) -> Result(Int, WebError) {
+    let full = try join_prefix(read rt.prefix, read path)
+    let segs = try parse_pattern_segs(read full)
+    let is_stat = segs_are_static(read segs)
+    let idx = list_len(read rt.routes)
+    if is_stat {
+        if bytes_eq(read method, "GET") {
+            _ = try map_put(inout rt.static_get, read full, idx) else WebError.Oom
+        } else if bytes_eq(read method, "POST") {
+            _ = try map_put(inout rt.static_post, read full, idx) else WebError.Oom
+        } else if bytes_eq(read method, "PUT") {
+            _ = try map_put(inout rt.static_put, read full, idx) else WebError.Oom
+        } else if bytes_eq(read method, "DELETE") {
+            _ = try map_put(inout rt.static_delete, read full, idx) else WebError.Oom
+        }
+    } else {
+        try trie_insert(inout rt.trie, read segs, read method, idx)
+    }
+    let def = RouteDef { method: method, group: rt.group, pattern: full, name: "", is_static: is_stat, segs: segs, handler: handler }
+    _ = try list_push(inout rt.routes, take def) else WebError.Oom
+    return ok(idx)
+}
+
+pub fn get(
+    rt: inout Router,
+    path: Bytes,
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+) -> Result(Int, WebError) {
+    return add_route(inout rt, "GET", path, handler)
+}
+
+pub fn post(
+    rt: inout Router,
+    path: Bytes,
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+) -> Result(Int, WebError) {
+    return add_route(inout rt, "POST", path, handler)
+}
+
+pub fn put(
+    rt: inout Router,
+    path: Bytes,
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+) -> Result(Int, WebError) {
+    return add_route(inout rt, "PUT", path, handler)
+}
+
+pub fn delete(
+    rt: inout Router,
+    path: Bytes,
+    handler: fn(read Request, read AppConfig, read Db, Cown(WriteTicket), read SecretKey) -> Result(Response, WebError) with Ffi + Entropy + Clock + CownSync
+) -> Result(Int, WebError) {
+    return add_route(inout rt, "DELETE", path, handler)
+}
+
+fn set_seg_constraint(
+    segs: inout List(RouteSeg),
+    param_name: read Bytes,
+    constraint: ParamConstraint
+) -> Unit {
+    var i = 0
+    while i >= 0 and i < list_len(read segs) {
+        if segs[i].is_param {
+            if bytes_eq(read segs[i].text, read param_name) {
+                segs[i].constraint = constraint
+                return ()
+            }
+        }
+        i = i +% 1
+    }
+}
+
+fn set_route_constraint(
+    routes: inout List(RouteDef),
+    route_idx: Int,
+    param_name: read Bytes,
+    constraint: ParamConstraint
+) -> Result(Unit, WebError) {
+    if route_idx >= 0 and route_idx < list_len(read routes) {
+        set_seg_constraint(inout routes[route_idx].segs, read param_name, constraint)
+        return ok(())
+    }
+    return err(WebError.Internal(1))
+}
+
+fn sync_trie_constraint(
+    routes: read List(RouteDef),
+    trie: inout List(TrieNode),
+    route_idx: Int,
+    param_name: read Bytes,
+    constraint: ParamConstraint
+) -> Unit {
+    if route_idx >= 0 and route_idx < list_len(read routes) {
+        trie_update_constraint(inout trie, read routes[route_idx].segs, read param_name, constraint)
+    }
+}
+
+pub fn where_param(
+    rt: inout Router,
+    route_idx: Int,
+    param_name: read Bytes,
+    constraint: ParamConstraint
+) -> Result(Unit, WebError) {
+    try set_route_constraint(inout rt.routes, route_idx, read param_name, constraint)
+    sync_trie_constraint(read rt.routes, inout rt.trie, route_idx, read param_name, constraint)
+    return ok(())
+}
+
+fn assign_route_name(
+    routes: inout List(RouteDef),
+    route_idx: Int,
+    rname: Bytes
+) -> Result(Unit, WebError) {
+    if route_idx >= 0 and route_idx < list_len(read routes) {
+        routes[route_idx].name = rname
+        return ok(())
+    }
+    return err(WebError.Internal(2))
+}
+
+pub fn name_route(rt: inout Router, route_idx: Int, rname: Bytes) -> Result(Unit, WebError) {
+    if route_idx < 0 or route_idx >= list_len(read rt.routes) {
+        return err(WebError.Internal(2))
+    }
+    _ = try map_put(inout rt.named_index, read rname, route_idx) else WebError.Oom
+    return assign_route_name(inout rt.routes, route_idx, take rname)
+}
+
+fn build_route_url(
+    routes: read List(RouteDef),
+    idx: Int,
+    param_val: read Bytes
+) -> Result(Bytes, WebError) {
+    if idx >= 0 and idx < list_len(read routes) {
+        var out = try buf_new(64) else WebError.Oom
+        if list_len(read routes[idx].segs) == 0 {
+            try buf_push_byte(inout out, '/') else WebError.Oom
+        } else {
+            for seg in read routes[idx].segs {
+                try buf_push_byte(inout out, '/') else WebError.Oom
+                if seg.is_param {
+                    try buf_append_bytes(inout out, read param_val) else WebError.Oom
+                } else {
+                    try buf_append_bytes(inout out, read seg.text) else WebError.Oom
+                }
+            }
+        }
+        let sl = try buf_slice(read out, 0, buf_len(read out)) else WebError.Oom
+        let res = try bytes_from_slice(sl) else WebError.Oom
+        return ok(res)
+    }
+    return err(WebError.NotFound)
+}
+
+pub fn route_url(rt: read Router, rname: read Bytes, param_val: read Bytes) -> Result(Bytes, WebError) {
+    let idx = try map_get(read rt.named_index, read rname) else WebError.NotFound
+    return build_route_url(read rt.routes, idx, read param_val)
+}
+
+pub fn route_list(rt: read Router) -> Result(List(Bytes), WebError) {
+    var lines = try list_new(Bytes, list_len(read rt.routes)) else WebError.Oom
+    for rd in read rt.routes {
+        var b = try buf_new(96) else WebError.Oom
+        try buf_append_bytes(inout b, read rd.method) else WebError.Oom
+        try buf_append_slice(inout b, str_slice(" ")) else WebError.Oom
+        try buf_append_bytes(inout b, read rd.pattern) else WebError.Oom
+        if bytes_len(read rd.name) > 0 {
+            try buf_append_slice(inout b, str_slice(" [")) else WebError.Oom
+            try buf_append_bytes(inout b, read rd.name) else WebError.Oom
+            try buf_push_byte(inout b, ']') else WebError.Oom
+        }
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else WebError.Oom
+        let line = try bytes_from_slice(sl) else WebError.Oom
+        _ = try list_push(inout lines, take line) else WebError.Oom
+    }
+    return ok(lines)
+}
+
+fn check_constraint[r](val: Slice(r), c: ParamConstraint) -> Bool {
+    let n = slice_len(val)
+    if n == 0 {
+        return false
+    }
+    match c {
+        ParamConstraint.Any => {
+            return true
+        }
+        ParamConstraint.Number => {
+            for i in 0 .. n {
+                let b = val[i]
+                if b < '0' or b > '9' {
+                    return false
+                }
+            }
+            return true
+        }
+        ParamConstraint.AlphaDash => {
+            for i in 0 .. n {
+                let b = val[i]
+                let is_az = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+                let is_num = b >= '0' and b <= '9'
+                if not (is_az or is_num or b == '-' or b == '_') {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}
+
+fn trie_match[r](
+    trie: read List(TrieNode),
+    method: read Bytes,
+    path: Slice(r),
+    params: inout Map(Bytes, Bytes)
+) -> Result(RouteMatch, WebError) {
+    let plen = slice_len(path)
+    var p = 0
+    var cur = 0
+    map_clear(inout params)
+    while p >= 0 and p < plen {
+        while p >= 0 and p < plen and path[p] == '/' {
+            p = p +% 1
+        }
+        if p < 0 or p >= plen {
+            break
+        }
+        let start = p
+        while p >= 0 and p < plen and path[p] != '/' {
+            p = p +% 1
+        }
+        let part = ssub(path, start, p)
+        let exact = trie_child_lookup_slice(read trie, cur, part)
+        if exact >= 0 {
+            cur = exact
+        } else if cur >= 0 and cur < list_len(read trie) and trie[cur].param_child >= 0 {
+            if not check_constraint(part, trie[cur].param_constraint) {
+                return ok(RouteMatch { found: false, route_idx: -1 })
+            }
+            let val_b = try bytes_from_slice(part) else WebError.Oom
+            _ = try map_put(inout params, read trie[cur].param_name, take val_b) else WebError.Oom
+            cur = trie[cur].param_child
+        } else {
+            return ok(RouteMatch { found: false, route_idx: -1 })
+        }
+    }
+    let idx = trie_get_handler_idx(read trie, cur, read method)
+    if idx >= 0 {
+        return ok(RouteMatch { found: true, route_idx: idx })
+    }
+    return ok(RouteMatch { found: false, route_idx: -1 })
+}
+
+pub fn match_route(
+    rt: read Router,
+    method: read Bytes,
+    path: read Bytes,
+    params: inout Map(Bytes, Bytes)
+) -> Result(RouteMatch, WebError) {
+    let path_sl = try bytes_slice(read path, 0, bytes_len(read path)) else WebError.Oom
+    if bytes_eq(read method, "GET") {
+        match map_get_slice(read rt.static_get, path_sl) {
+            ok(idx) => {
+                return ok(RouteMatch { found: true, route_idx: idx })
+            }
+            err(_) => {
+            }
+        }
+    } else if bytes_eq(read method, "POST") {
+        match map_get_slice(read rt.static_post, path_sl) {
+            ok(idx) => {
+                return ok(RouteMatch { found: true, route_idx: idx })
+            }
+            err(_) => {
+            }
+        }
+    } else if bytes_eq(read method, "PUT") {
+        match map_get_slice(read rt.static_put, path_sl) {
+            ok(idx) => {
+                return ok(RouteMatch { found: true, route_idx: idx })
+            }
+            err(_) => {
+            }
+        }
+    } else if bytes_eq(read method, "DELETE") {
+        match map_get_slice(read rt.static_delete, path_sl) {
+            ok(idx) => {
+                return ok(RouteMatch { found: true, route_idx: idx })
+            }
+            err(_) => {
+            }
+        }
+    }
+    return trie_match(read rt.trie, read method, path_sl, inout params)
+}
+
+pub fn path_param(req: read Request, name: read Bytes) -> Result(Bytes, WebError) {
+    let val = try map_get(read req.params, read name) else WebError.NotFound
+    return ok(val)
+}
+
+pub fn path_param_int(req: read Request, name: read Bytes) -> Result(Int, WebError) {
+    let raw = try map_get(read req.params, read name) else WebError.NotFound
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw)) else WebError.BadRequest
+    let n = try slice_parse_int(sl) else WebError.BadRequest
+    return ok(n)
+}
+
+pub fn req_header[r](req: read[r] Request, name: Slice(static)) -> Result(Slice(r), WebError) {
+    let hb = try bytes_slice(read req.headers_block, 0, bytes_len(read req.headers_block)) else WebError.NotFound
+    let val = try Http.header_get(hb, name) else WebError.NotFound
+    return ok(val)
+}
+
+pub fn query_param_int(req: read Request, key: read Bytes, default_val: Int) -> Int {
+    let qlen = bytes_len(read req.query)
+    if qlen == 0 {
+        return default_val
+    }
+    let qsl = match bytes_slice(read req.query, 0, qlen) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return default_val
+        }
+    }
+    let n = slice_len(qsl)
+    var i = 0
+    while i >= 0 and i < n {
+        let start = i
+        while i >= 0 and i < n and qsl[i] != '&' {
+            i = i +% 1
+        }
+        let seg = ssub(qsl, start, i)
+        let seglen = slice_len(seg)
+        var eq_pos = -1
+        for j in 0 .. seglen {
+            if seg[j] == '=' {
+                eq_pos = j
+                break
+            }
+        }
+        if eq_pos > 0 and eq_pos < seglen {
+            let k = ssub(seg, 0, eq_pos)
+            if slice_eq_bytes(k, read key) {
+                let v = ssub(seg, eq_pos +% 1, seglen)
+                match slice_parse_int(v) {
+                    ok(val) => {
+                        return val
+                    }
+                    err(_) => {
+                        return default_val
+                    }
+                }
+            }
+        }
+        i = i +% 1
+    }
+    return default_val
+}
+
+pub fn new_response(status: Int, content_type: Bytes) -> Result(Response, WebError) {
+    let hdrs = try list_new(HttpHeader, 8) else WebError.Oom
+    let body = try buf_new(128) else WebError.Oom
+    return ok(Response { status: status, content_type: content_type, headers: hdrs, body: body })
+}
+
+pub fn add_header(resp: inout Response, name: Bytes, val: Bytes) -> Result(Unit, WebError) {
+    _ = try list_push(inout resp.headers, HttpHeader { name: name, val: val }) else WebError.Oom
+    return ok(())
+}
+
+pub fn json_bytes_status(status: Int, payload: read Bytes) -> Result(Response, WebError) {
+    var resp = try new_response(status, "application/json")
+    try buf_append_bytes(inout resp.body, read payload) else WebError.Oom
+    return ok(resp)
+}
+
+pub fn json_bytes(payload: read Bytes) -> Result(Response, WebError) {
+    return json_bytes_status(200, read payload)
+}
+
+pub fn json_buf_status(status: Int, body: take ByteBuf) -> Result(Response, WebError) {
+    let hdrs = try list_new(HttpHeader, 8) else WebError.Oom
+    return ok(Response { status: status, content_type: "application/json", headers: hdrs, body: body })
+}
+
+pub fn text_status(status: Int, text: Slice(static)) -> Result(Response, WebError) {
+    var resp = try new_response(status, "text/plain; charset=utf-8")
+    try buf_append_slice(inout resp.body, text) else WebError.Oom
+    return ok(resp)
+}
+
+pub fn no_content() -> Result(Response, WebError) {
+    return new_response(204, "text/plain")
+}
+
+pub fn abort_json(status: Int, msg: Slice(static)) -> Result(Response, WebError) {
+    var body = try buf_new(96) else WebError.Oom
+    try buf_append_slice(inout body, str_slice("{\"message\":\"")) else WebError.Oom
+    try buf_append_slice(inout body, msg) else WebError.Oom
+    try buf_append_slice(inout body, str_slice("\"}")) else WebError.Oom
+    return json_buf_status(status, take body)
+}
+
+pub fn inertia_render(
+    req: read Request,
+    cfg: read AppConfig,
+    component: read Bytes,
+    props_json: read Bytes
+) -> Result(Response, WebError) {
+    if req.is_inertia and bytes_eq(read req.method, "GET") {
+        if bytes_len(read req.inertia_version) > 0 and not bytes_eq(read req.inertia_version, read cfg.inertia_version) {
+            var conflict = try new_response(409, "text/plain")
+            let url_copy = try bytes_clone(read req.target) else WebError.Oom
+            try add_header(inout conflict, "X-Inertia-Location", take url_copy)
+            return ok(conflict)
+        }
+    }
+    var page = try buf_new(bytes_len(read props_json) +% 160) else WebError.Oom
+    try buf_append_slice(inout page, str_slice("{\"component\":")) else WebError.Oom
+    try Json.encode_str(read component, inout page) else WebError.Oom
+    try buf_append_slice(inout page, str_slice(",\"props\":")) else WebError.Oom
+    try buf_append_bytes(inout page, read props_json) else WebError.Oom
+    try buf_append_slice(inout page, str_slice(",\"url\":")) else WebError.Oom
+    try Json.encode_str(read req.target, inout page) else WebError.Oom
+    try buf_append_slice(inout page, str_slice(",\"version\":")) else WebError.Oom
+    try Json.encode_str(read cfg.inertia_version, inout page) else WebError.Oom
+    try buf_push_byte(inout page, '}') else WebError.Oom
+    if req.is_inertia {
+        var resp = try json_buf_status(200, take page)
+        try add_header(inout resp, "X-Inertia", "true")
+        try add_header(inout resp, "Vary", "X-Inertia")
+        return ok(resp)
+    }
+    var html = try buf_new(buf_len(read page) +% 128) else WebError.Oom
+    try buf_append_slice(inout html, str_slice("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div id=\"app\" data-page='")) else WebError.Oom
+    let psl = try buf_slice(read page, 0, buf_len(read page)) else WebError.Oom
+    try buf_append_slice(inout html, psl) else WebError.Oom
+    try buf_append_slice(inout html, str_slice("'></div></body></html>")) else WebError.Oom
+    let hdrs = try list_new(HttpHeader, 8) else WebError.Oom
+    var resp = Response { status: 200, content_type: "text/html; charset=utf-8", headers: hdrs, body: html }
+    try add_header(inout resp, "Vary", "X-Inertia")
+    return ok(resp)
+}
+
+pub fn split_target(target: read Bytes) -> Result(List(Bytes), WebError) {
+    var out = try list_new(Bytes, 2) else WebError.Oom
+    let sl = try bytes_slice(read target, 0, bytes_len(read target)) else WebError.Oom
+    let n = slice_len(sl)
+    var qpos = -1
+    for i in 0 .. n {
+        if sl[i] == '?' {
+            qpos = i
+            break
+        }
+    }
+    if qpos < 0 {
+        let p = try bytes_clone(read target) else WebError.Oom
+        _ = try list_push(inout out, take p) else WebError.Oom
+        _ = try list_push(inout out, "") else WebError.Oom
+    } else {
+        let p = try bytes_from_slice(ssub(sl, 0, qpos)) else WebError.Oom
+        let q = try bytes_from_slice(ssub(sl, qpos +% 1, n)) else WebError.Oom
+        _ = try list_push(inout out, take p) else WebError.Oom
+        _ = try list_push(inout out, take q) else WebError.Oom
+    }
+    return ok(out)
+}

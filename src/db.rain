@@ -1,0 +1,270 @@
+module Db
+
+import rain_sqlite.Sqlite
+import Web
+
+pub struct Migration {
+    name: Bytes,
+    sql: Bytes
+}
+
+pub struct SqlParam {
+    is_int: Bool,
+    int_val: Int,
+    text_val: Bytes
+}
+
+pub struct WhereClause {
+    column: Bytes,
+    op: Bytes,
+    is_in: Bool,
+    param: SqlParam,
+    in_ints: List(Int)
+}
+
+pub struct QueryBuilder {
+    table: Bytes,
+    columns: List(Bytes),
+    wheres: List(WhereClause),
+    order_col: Bytes,
+    order_desc: Bool,
+    limit_val: Int,
+    offset_val: Int
+}
+
+pub struct CompiledSql {
+    sql: Bytes,
+    params: List(SqlParam)
+}
+
+derive(Clone, Json)
+pub struct PageMeta {
+    current_page: Int,
+    per_page: Int,
+    total: Int,
+    last_page: Int
+}
+
+pub linear struct WriteGuard {
+    gate: Cown(WriteTicket)
+}
+
+pub fn lock_write(gate: Cown(WriteTicket)) -> WriteGuard {
+    let my_ticket = when (inout gate) {
+        let t = gate.next
+        gate.next = t +% 1
+        yield t
+    }
+    when (read gate) {
+        if gate.serving != my_ticket {
+            retry
+        }
+    }
+    return WriteGuard { gate: gate }
+}
+
+pub fn unlock_write(guard: take WriteGuard) -> Unit {
+    let WriteGuard { gate: g } = guard
+    when (inout g) {
+        g.serving = g.serving +% 1
+    }
+}
+
+pub fn open_wal(path: read Bytes) -> Result(Db, WebError) with Ffi {
+    let db = try Sqlite.open(read path) else WebError.Database(1)
+    errdefer Sqlite.close_db(take db)
+    try Sqlite.set_busy_timeout(read db, 5000) else WebError.Database(2)
+    try Sqlite.exec(read db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;") else WebError.Database(3)
+    return ok(db)
+}
+
+pub fn open_memory() -> Result(Db, WebError) with Ffi {
+    let db = try Sqlite.open_memory() else WebError.Database(1)
+    errdefer Sqlite.close_db(take db)
+    try Sqlite.set_busy_timeout(read db, 5000) else WebError.Database(2)
+    try Sqlite.exec(read db, "PRAGMA foreign_keys=ON;") else WebError.Database(3)
+    return ok(db)
+}
+
+pub fn run_migrations(db: read Db, migrations: read List(Migration)) -> Result(Int, WebError) with Ffi {
+    try Sqlite.exec(read db, "CREATE TABLE IF NOT EXISTS migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);") else WebError.Database(10)
+    var applied = 0
+    for mig in read migrations {
+        var exists = false
+        with chk = try Sqlite.prepare(read db, "SELECT 1 FROM migrations WHERE name = ?1 LIMIT 1") else WebError.Database(11) {
+            try Sqlite.bind_text(read chk, 1, read mig.name) else WebError.Database(12)
+            exists = try Sqlite.step(read chk) else WebError.Database(13)
+        } close Sqlite.finalize(take chk)
+        if not exists {
+            var tx = try Sqlite.begin_immediate(read db) else WebError.Database(14)
+            errdefer Sqlite.rollback(take tx)
+            try Sqlite.exec(read db, read mig.sql) else WebError.Database(15)
+            with ins = try Sqlite.prepare(read db, "INSERT INTO migrations (name) VALUES (?1)") else WebError.Database(16) {
+                try Sqlite.bind_text(read ins, 1, read mig.name) else WebError.Database(17)
+                _ = try Sqlite.step(read ins) else WebError.Database(18)
+            } close Sqlite.finalize(take ins)
+            try Sqlite.commit(take tx) else WebError.Database(19)
+            applied = applied +% 1
+        }
+    }
+    return ok(applied)
+}
+
+pub fn table(name: Bytes) -> Result(QueryBuilder, WebError) {
+    let cols = try list_new(Bytes, 8) else WebError.Oom
+    let ws = try list_new(WhereClause, 4) else WebError.Oom
+    return ok(QueryBuilder { table: name, columns: cols, wheres: ws, order_col: "", order_desc: false, limit_val: -1, offset_val: -1 })
+}
+
+pub fn select_col(qb: inout QueryBuilder, col: Bytes) -> Result(Unit, WebError) {
+    _ = try list_push(inout qb.columns, take col) else WebError.Oom
+    return ok(())
+}
+
+pub fn where_int(qb: inout QueryBuilder, col: Bytes, op: Bytes, val: Int) -> Result(Unit, WebError) {
+    let empty_in = try list_new(Int, 1) else WebError.Oom
+    let w = WhereClause { column: col, op: op, is_in: false, param: SqlParam { is_int: true, int_val: val, text_val: "" }, in_ints: empty_in }
+    _ = try list_push(inout qb.wheres, take w) else WebError.Oom
+    return ok(())
+}
+
+pub fn where_bool(qb: inout QueryBuilder, col: Bytes, val: Bool) -> Result(Unit, WebError) {
+    let iv = if val {
+        yield 1
+    } else {
+        yield 0
+    }
+    return where_int(inout qb, col, "=", iv)
+}
+
+pub fn where_in_ints(qb: inout QueryBuilder, col: Bytes, vals: take List(Int)) -> Result(Unit, WebError) {
+    let w = WhereClause { column: col, op: "IN", is_in: true, param: SqlParam { is_int: true, int_val: 0, text_val: "" }, in_ints: vals }
+    _ = try list_push(inout qb.wheres, take w) else WebError.Oom
+    return ok(())
+}
+
+pub fn order_by_asc(qb: inout QueryBuilder, col: Bytes) -> Unit {
+    qb.order_col = col
+    qb.order_desc = false
+}
+
+pub fn order_by_desc(qb: inout QueryBuilder, col: Bytes) -> Unit {
+    qb.order_col = col
+    qb.order_desc = true
+}
+
+pub fn limit(qb: inout QueryBuilder, n: Int) -> Unit {
+    qb.limit_val = n
+}
+
+pub fn offset(qb: inout QueryBuilder, n: Int) -> Unit {
+    qb.offset_val = n
+}
+
+pub fn to_sql(qb: read QueryBuilder) -> Result(CompiledSql, WebError) {
+    var buf = try buf_new(192) else WebError.Oom
+    var params = try list_new(SqlParam, 16) else WebError.Oom
+    try buf_append_slice(inout buf, str_slice("SELECT ")) else WebError.Oom
+    let clen = list_len(read qb.columns)
+    if clen == 0 {
+        try buf_push_byte(inout buf, '*') else WebError.Oom
+    } else {
+        for i, col in read qb.columns {
+            if i > 0 {
+                try buf_append_slice(inout buf, str_slice(", ")) else WebError.Oom
+            }
+            try buf_push_byte(inout buf, '"') else WebError.Oom
+            try buf_append_bytes(inout buf, read col) else WebError.Oom
+            try buf_push_byte(inout buf, '"') else WebError.Oom
+        }
+    }
+    try buf_append_slice(inout buf, str_slice(" FROM \"")) else WebError.Oom
+    try buf_append_bytes(inout buf, read qb.table) else WebError.Oom
+    try buf_push_byte(inout buf, '"') else WebError.Oom
+    let wlen = list_len(read qb.wheres)
+    if wlen > 0 {
+        try buf_append_slice(inout buf, str_slice(" WHERE ")) else WebError.Oom
+        for wi, w in read qb.wheres {
+            if wi > 0 {
+                try buf_append_slice(inout buf, str_slice(" AND ")) else WebError.Oom
+            }
+            try buf_push_byte(inout buf, '"') else WebError.Oom
+            try buf_append_bytes(inout buf, read w.column) else WebError.Oom
+            if w.is_in {
+                try buf_append_slice(inout buf, str_slice("\" IN (")) else WebError.Oom
+                for ii, iv in read w.in_ints {
+                    if ii > 0 {
+                        try buf_append_slice(inout buf, str_slice(", ")) else WebError.Oom
+                    }
+                    try buf_push_byte(inout buf, '?') else WebError.Oom
+                    _ = try list_push(inout params, SqlParam { is_int: true, int_val: iv, text_val: "" }) else WebError.Oom
+                }
+                try buf_push_byte(inout buf, ')') else WebError.Oom
+            } else {
+                try buf_append_slice(inout buf, str_slice("\" ")) else WebError.Oom
+                try buf_append_bytes(inout buf, read w.op) else WebError.Oom
+                try buf_append_slice(inout buf, str_slice(" ?")) else WebError.Oom
+                let ptext = try bytes_clone(read w.param.text_val) else WebError.Oom
+                _ = try list_push(inout params, SqlParam { is_int: w.param.is_int, int_val: w.param.int_val, text_val: ptext }) else WebError.Oom
+            }
+        }
+    }
+    if bytes_len(read qb.order_col) > 0 {
+        try buf_append_slice(inout buf, str_slice(" ORDER BY \"")) else WebError.Oom
+        try buf_append_bytes(inout buf, read qb.order_col) else WebError.Oom
+        if qb.order_desc {
+            try buf_append_slice(inout buf, str_slice("\" DESC")) else WebError.Oom
+        } else {
+            try buf_append_slice(inout buf, str_slice("\" ASC")) else WebError.Oom
+        }
+    }
+    if qb.limit_val >= 0 {
+        try buf_append_slice(inout buf, str_slice(" LIMIT ")) else WebError.Oom
+        try buf_append_int(inout buf, qb.limit_val) else WebError.Oom
+    }
+    if qb.offset_val >= 0 {
+        try buf_append_slice(inout buf, str_slice(" OFFSET ")) else WebError.Oom
+        try buf_append_int(inout buf, qb.offset_val) else WebError.Oom
+    }
+    let sl = try buf_slice(read buf, 0, buf_len(read buf)) else WebError.Oom
+    let sql = try bytes_from_slice(sl) else WebError.Oom
+    return ok(CompiledSql { sql: sql, params: params })
+}
+
+pub fn bind_all(stmt: read Stmt, params: read List(SqlParam)) -> Result(Unit, WebError) with Ffi {
+    for i, p in read params {
+        let idx = i +% 1
+        if p.is_int {
+            try Sqlite.bind_int(read stmt, idx, p.int_val) else WebError.Database(20)
+        } else {
+            try Sqlite.bind_text(read stmt, idx, read p.text_val) else WebError.Database(21)
+        }
+    }
+    return ok(())
+}
+
+pub fn page_meta(total: Int, page: Int, per_page: Int) -> PageMeta {
+    let safe_per = if per_page <= 0 {
+        yield 15
+    } else {
+        yield per_page
+    }
+    let safe_page = if page <= 0 {
+        yield 1
+    } else {
+        yield page
+    }
+    let last = match div_ceil(total, safe_per) {
+        ok(v) => {
+            yield if v <= 0 {
+                yield 1
+            } else {
+                yield v
+            }
+        }
+        err(_) => {
+            yield 1
+        }
+    }
+    return PageMeta { current_page: safe_page, per_page: safe_per, total: total, last_page: last }
+}

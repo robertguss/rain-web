@@ -1,0 +1,79 @@
+module Dashboard
+
+import std.Json
+import rain_sqlite.Sqlite
+import rain_crypto.Vault
+import rain_web.Web
+import rain_web.Session
+import models.ArticleModel
+
+derive(Clone, Json)
+pub struct PingResp {
+    status: Bytes,
+    version: Bytes
+}
+
+derive(Clone, Json)
+pub struct DashboardProps {
+    app_name: Bytes,
+    user_id: Int,
+    article_count: Int
+}
+
+pub fn ping(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let ver = try bytes_clone(read cfg.version) else WebError.Oom
+    let out = PingResp { status: "ok", version: ver }
+    let body = try Json.to_json(read out) else WebError.Internal(30)
+    return Web.json_bytes(read body)
+}
+
+pub fn health(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    return Web.text_status(200, str_slice("OK"))
+}
+
+pub fn noop(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    return Web.no_content()
+}
+
+pub fn web_action(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    return Web.json_bytes("{\"saved\":true}")
+}
+
+pub fn show(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    try Session.authorize(ArticleModel.can_view_dashboard(req.auth_user_id))
+    let count = try ArticleModel.count_articles(read db)
+    let name_c = try bytes_clone(read cfg.name) else WebError.Oom
+    let props = DashboardProps { app_name: name_c, user_id: req.auth_user_id, article_count: count }
+    let props_json = try Json.to_json(read props) else WebError.Internal(31)
+    return Web.inertia_render(read req, read cfg, "Dashboard", read props_json)
+}

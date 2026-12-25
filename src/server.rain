@@ -1,0 +1,325 @@
+module Server
+
+import std.Http
+import std.Str
+import rain_sqlite.Sqlite
+import rain_crypto.Vault
+import Web
+import Middleware
+import Session
+import Db
+
+pub fn build_request_from_http(raw: read HttpReq) -> Result(Request, WebError) {
+    let parts = try Web.split_target(read raw.target)
+    if list_len(read parts) < 2 {
+        return err(WebError.BadRequest)
+    }
+    let path = try bytes_clone(read parts[0]) else WebError.Oom
+    let query = try bytes_clone(read parts[1]) else WebError.Oom
+    let method = try bytes_clone(read raw.method) else WebError.Oom
+    let target = try bytes_clone(read raw.target) else WebError.Oom
+    let hb = try bytes_clone(read raw.headers_block) else WebError.Oom
+    let body_sl = try buf_slice(read raw.body, 0, buf_len(read raw.body)) else WebError.Oom
+    let body = try bytes_from_slice(body_sl) else WebError.Oom
+    let params = try map_new(Bytes, Bytes, 4) else WebError.Oom
+    let cookies = try map_new(Bytes, Bytes, 2) else WebError.Oom
+    let sess = try map_new(Bytes, Bytes, 2) else WebError.Oom
+    let hb_sl = try bytes_slice(read hb, 0, bytes_len(read hb)) else WebError.Oom
+    let is_inertia = match Http.header_get(hb_sl, str_slice("x-inertia")) {
+        ok(v) => {
+            yield slice_eq(v, str_slice("true"))
+        }
+        err(_) => {
+            yield false
+        }
+    }
+    let in_ver = match Http.header_get(hb_sl, str_slice("x-inertia-version")) {
+        ok(v) => {
+            yield try bytes_from_slice(v) else WebError.Oom
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    return ok(Request { method: method, target: target, path: path, query: query, headers_block: hb, body: body, params: params, cookies: cookies, session: sess, session_dirty: false, auth_user_id: 0, csrf_token: "", is_inertia: is_inertia, inertia_version: in_ver })
+}
+
+pub fn build_test_request(
+    method: Bytes,
+    target: Bytes,
+    headers_block: Bytes,
+    body: Bytes
+) -> Result(Request, WebError) {
+    let parts = try Web.split_target(read target)
+    if list_len(read parts) < 2 {
+        return err(WebError.BadRequest)
+    }
+    let path = try bytes_clone(read parts[0]) else WebError.Oom
+    let query = try bytes_clone(read parts[1]) else WebError.Oom
+    let params = try map_new(Bytes, Bytes, 4) else WebError.Oom
+    let cookies = try map_new(Bytes, Bytes, 2) else WebError.Oom
+    let sess = try map_new(Bytes, Bytes, 2) else WebError.Oom
+    let hb_sl = try bytes_slice(read headers_block, 0, bytes_len(read headers_block)) else WebError.Oom
+    let is_inertia = match Http.header_get(hb_sl, str_slice("x-inertia")) {
+        ok(v) => {
+            yield slice_eq(v, str_slice("true"))
+        }
+        err(_) => {
+            yield false
+        }
+    }
+    let in_ver = match Http.header_get(hb_sl, str_slice("x-inertia-version")) {
+        ok(v) => {
+            yield try bytes_from_slice(v) else WebError.Oom
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    return ok(Request { method: method, target: target, path: path, query: query, headers_block: headers_block, body: body, params: params, cookies: cookies, session: sess, session_dirty: false, auth_user_id: 0, csrf_token: "", is_inertia: is_inertia, inertia_version: in_ver })
+}
+
+fn error_to_response(e: WebError) -> Result(Response, WebError) {
+    match e {
+        WebError.NotFound => {
+            return Web.abort_json(404, str_slice("Not Found"))
+        }
+        WebError.MethodNotAllowed => {
+            return Web.abort_json(405, str_slice("Method Not Allowed"))
+        }
+        WebError.Unauthorized => {
+            return Web.abort_json(401, str_slice("Unauthenticated"))
+        }
+        WebError.Forbidden => {
+            return Web.abort_json(403, str_slice("This action is unauthorized."))
+        }
+        WebError.CsrfMismatch => {
+            return Web.abort_json(419, str_slice("CSRF token mismatch."))
+        }
+        WebError.BadRequest => {
+            return Web.abort_json(400, str_slice("Bad Request"))
+        }
+        _ => {
+            return Web.abort_json(500, str_slice("Server Error"))
+        }
+    }
+}
+
+fn dispatch_route_idx(
+    routes: read List(RouteDef),
+    idx: Int,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey,
+    req: inout Request
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    if idx >= 0 and idx < list_len(read routes) {
+        let grp = routes[idx].group
+        let is_web = Eq.eq(read grp, read RouteGroup.Web)
+        if is_web {
+            try Session.start_web_session(inout req, read key)
+            match Middleware.verify_csrf(read req, read cfg) {
+                ok(_) => {
+                }
+                err(ce) => {
+                    var eresp = try error_to_response(ce)
+                    try Session.finish_web_session(read req, inout eresp, read key)
+                    try Middleware.apply_cors_headers(read req, read cfg, inout eresp)
+                    try Middleware.apply_security_headers(read cfg, inout eresp)
+                    return ok(eresp)
+                }
+            }
+        }
+        let handler = routes[idx].handler
+        var resp = match handler(read req, read cfg, read db, write_gate, read key) {
+            ok(r) => {
+                yield r
+            }
+            err(e) => {
+                yield try error_to_response(e)
+            }
+        }
+        if is_web {
+            try Session.finish_web_session(read req, inout resp, read key)
+        }
+        try Middleware.apply_cors_headers(read req, read cfg, inout resp)
+        try Middleware.apply_security_headers(read cfg, inout resp)
+        return ok(resp)
+    }
+    return Web.abort_json(500, str_slice("Router index error"))
+}
+
+pub fn dispatch(
+    rt: read Router,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey,
+    req: inout Request
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    if bytes_eq(read req.method, "OPTIONS") {
+        match Middleware.handle_cors_preflight(read req, read cfg) {
+            ok(preflight) => {
+                return ok(preflight)
+            }
+            err(_) => {
+            }
+        }
+    }
+    let matched = try Web.match_route(read rt, read req.method, read req.path, inout req.params)
+    if not matched.found {
+        let fb = rt.fallback_handler
+        var resp = match fb(read req, read cfg, read db, write_gate, read key) {
+            ok(r) => {
+                yield r
+            }
+            err(e) => {
+                yield try error_to_response(e)
+            }
+        }
+        try Middleware.apply_cors_headers(read req, read cfg, inout resp)
+        try Middleware.apply_security_headers(read cfg, inout resp)
+        return ok(resp)
+    }
+    return dispatch_route_idx(read rt.routes, matched.route_idx, read cfg, read db, write_gate, read key, inout req)
+}
+
+fn write_resp_to_http(resp: read Response, out: inout HttpResp) -> Unit {
+    Http.resp_set_status(inout out, resp.status)
+    match bytes_clone(read resp.content_type) {
+        ok(ct) => {
+            Http.resp_set_content_type(inout out, take ct)
+        }
+        err(_) => {
+        }
+    }
+    for h in read resp.headers {
+        match bytes_clone(read h.name) {
+            ok(hn) => {
+                match bytes_clone(read h.val) {
+                    ok(hv) => {
+                        _ = Http.resp_add_header(inout out, take hn, take hv)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    match buf_slice(read resp.body, 0, buf_len(read resp.body)) {
+        ok(bsl) => {
+            _ = Http.resp_write_slice(inout out, bsl)
+        }
+        err(_) => {
+        }
+    }
+}
+
+pub fn serve(
+    listener: read TcpListener,
+    http_cfg: HttpServerConfig,
+    cfg: read AppConfig,
+    rt: read Router
+) -> Result(Int, HttpError) with Net, Clock, Entropy, Ffi {
+    if http_cfg.max_conns <= 0 {
+        return ok(0)
+    }
+    let max_active = if http_cfg.max_active_conns <= 0 {
+        yield 64
+    } else {
+        yield http_cfg.max_active_conns
+    }
+    let init_gate: [Int; 2] = [0, 0]
+    let app_key = cfg.app_key
+    let init_ticket = Web.new_write_ticket()
+    with cown write_gate = init_ticket {
+        with cown gate = init_gate {
+            scope {
+                var c = 0
+                while c < http_cfg.max_conns {
+                    when (inout gate) {
+                        if gate[0] >= max_active {
+                            retry
+                        }
+                        gate[0] = gate[0] +% 1
+                    }
+                    let acc_res = if http_cfg.accept_timeout_ms > 0 {
+                        yield tcp_accept_for(read listener, http_cfg.accept_timeout_ms)
+                    } else {
+                        yield tcp_accept(read listener)
+                    }
+                    match acc_res {
+                        ok(conn) => {
+                            spawn [http_cfg, app_key, cfg, rt, write_gate, gate, take conn] {
+                                var done_n = 0
+                                with s = conn {
+                                    match Vault.key_from_slice(app_key[0 .. 32]) {
+                                        ok(k_init) => {
+                                            with sk = k_init {
+                                                match Db.open_wal(read cfg.db_path) {
+                                                    ok(db_init) => {
+                                                        with db = db_init {
+                                                            match Http.serve_conn_with_config(read s, http_cfg, |hreq: read HttpReq, hres: inout HttpResp| {
+                                                                match build_request_from_http(read hreq) {
+                                                                    ok(req_init) => {
+                                                                        var req = req_init
+                                                                        match dispatch(read rt, read cfg, read db, write_gate, read sk, inout req) {
+                                                                            ok(resp) => {
+                                                                                write_resp_to_http(read resp, inout hres)
+                                                                            }
+                                                                            err(_) => {
+                                                                                Http.resp_set_status(inout hres, 500)
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    err(_) => {
+                                                                        Http.resp_set_status(inout hres, 400)
+                                                                    }
+                                                                }
+                                                            }) {
+                                                                ok(n) => {
+                                                                    done_n = n
+                                                                }
+                                                                err(_) => {
+                                                                }
+                                                            }
+                                                        } close Sqlite.close_db(take db)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            } close Vault.close_key(take sk)
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                } close tcp_close_stream(take s)
+                                when (inout gate) {
+                                    gate[0] = gate[0] -% 1
+                                    gate[1] = gate[1] +% done_n
+                                }
+                            }
+                            c = c +% 1
+                        }
+                        err(code) => {
+                            when (inout gate) {
+                                gate[0] = gate[0] -% 1
+                            }
+                            if http_cfg.accept_timeout_ms > 0 and code == 12 {
+                                break
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            let served_total = when (read gate) {
+                yield gate[1]
+            }
+            return ok(served_total)
+        }
+    }
+}

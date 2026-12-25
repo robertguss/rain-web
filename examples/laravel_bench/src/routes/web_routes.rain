@@ -1,0 +1,16 @@
+module WebRoutes
+
+import rain_web.Web
+import handlers.Dashboard
+
+pub fn register(route: inout Router) -> Result(Unit, WebError) {
+    Web.set_group(inout route, "", RouteGroup.Web)
+    let wping = try Web.get(inout route, "/web-ping", Dashboard.ping)
+    try Web.name_route(inout route, wping, "web.ping")
+    let dash = try Web.get(inout route, "/dashboard", Dashboard.show)
+    try Web.name_route(inout route, dash, "dashboard.show")
+    _ = try Web.post(inout route, "/web-action", Dashboard.web_action)
+    Web.reset_group(inout route)
+    _ = try Web.get(inout route, "/up", Dashboard.health)
+    return ok(())
+}

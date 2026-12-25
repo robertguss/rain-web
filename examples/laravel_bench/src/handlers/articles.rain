@@ -1,0 +1,194 @@
+module Articles
+
+import std.Json
+import rain_sqlite.Sqlite
+import rain_crypto.Vault
+import rain_web.Web
+import rain_web.Db
+import rain_web.Validation
+import models.ArticleModel
+
+derive(Clone, Json)
+pub struct AuthorInput {
+    name: Bytes,
+    email: Bytes
+}
+
+derive(Clone, Json)
+pub struct CreateArticleInput {
+    title: Bytes,
+    slug: Bytes,
+    body: Bytes,
+    category: Bytes,
+    website: Bytes,
+    votes: Int,
+    published: Bool,
+    tags: List(Bytes),
+    author: AuthorInput
+}
+
+derive(Clone, Json)
+pub struct OrgArticleResp {
+    org: Bytes,
+    article: Int
+}
+
+pub fn validate_create_input(input: read CreateArticleInput) -> Result(Validator, WebError) {
+    var v = try Validation.new_validator()
+    try Validation.required_str(inout v, "title", read input.title)
+    try Validation.min_str(inout v, "title", read input.title, 3)
+    try Validation.max_str(inout v, "title", read input.title, 160)
+    try Validation.required_str(inout v, "slug", read input.slug)
+    try Validation.alpha_dash(inout v, "slug", read input.slug)
+    try Validation.max_str(inout v, "slug", read input.slug, 120)
+    try Validation.required_str(inout v, "body", read input.body)
+    try Validation.min_str(inout v, "body", read input.body, 10)
+    try Validation.max_str(inout v, "body", read input.body, 10000)
+    try Validation.required_str(inout v, "category", read input.category)
+    try Validation.in_four(inout v, "category", read input.category, str_slice("news"), str_slice("engineering"), str_slice("release"), str_slice("guide"))
+    try Validation.url(inout v, "website", read input.website)
+    try Validation.min_int(inout v, "votes", input.votes, 0)
+    try Validation.max_int(inout v, "votes", input.votes, 100000)
+    try Validation.list_bounds(inout v, "tags", read input.tags, 1, 5)
+    try Validation.each_alpha_dash(inout v, "tags", read input.tags, 32)
+    try Validation.required_str(inout v, "author.name", read input.author.name)
+    try Validation.min_str(inout v, "author.name", read input.author.name, 2)
+    try Validation.max_str(inout v, "author.name", read input.author.name, 100)
+    try Validation.required_str(inout v, "author.email", read input.author.email)
+    try Validation.email(inout v, "author.email", read input.author.email)
+    try Validation.max_str(inout v, "author.email", read input.author.email, 255)
+    return ok(v)
+}
+
+pub fn index(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let articles = try ArticleModel.list_published_with_relations(read db, 10)
+    let body = try Json.to_json(read articles) else WebError.Internal(20)
+    return Web.json_bytes(read body)
+}
+
+pub fn show(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let id = try Web.path_param_int(read req, "article")
+    let article = try ArticleModel.find(read db, id)
+    let body = try Json.to_json(read article) else WebError.Internal(21)
+    return Web.json_bytes(read body)
+}
+
+pub fn paginate(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let page = Web.query_param_int(read req, "page", 1)
+    let per_page = Web.query_param_int(read req, "per_page", 15)
+    let pg = try ArticleModel.paginate(read db, page, per_page)
+    let body = try Json.to_json(read pg) else WebError.Internal(22)
+    return Web.json_bytes(read body)
+}
+
+pub fn store(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let bsl = try bytes_slice(read req.body, 0, bytes_len(read req.body)) else WebError.BadRequest
+    let input = match Json.from_json(CreateArticleInput, bsl) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            var v = try Validation.new_validator()
+            try Validation.add_error(inout v, "payload", "Malformed or incomplete JSON payload.")
+            return Validation.to_422_response(read v)
+        }
+    }
+    let v = try validate_create_input(read input)
+    if Validation.fails(read v) {
+        return Validation.to_422_response(read v)
+    }
+    with wg = Db.lock_write(write_gate) {
+        let created = try ArticleModel.create(read db, 1, read input.title, read input.slug, read input.body, input.votes, input.published)
+        let body = try Json.to_json(read created) else WebError.Internal(23)
+        return Web.json_bytes_status(201, read body)
+    } close Db.unlock_write(take wg)
+}
+
+pub fn validate_form(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let pairs = try Validation.parse_form_urlencoded(read req.body)
+    var title = ""
+    var slug = ""
+    var body = ""
+    var category = ""
+    var website = ""
+    var votes = 0
+    var published = false
+    var tags = try list_new(Bytes, 8) else WebError.Oom
+    var aname = ""
+    var aemail = ""
+    for p in read pairs {
+        if bytes_eq(read p.key, "title") {
+            title = try bytes_clone(read p.val) else WebError.Oom
+        } else if bytes_eq(read p.key, "slug") {
+            slug = try bytes_clone(read p.val) else WebError.Oom
+        } else if bytes_eq(read p.key, "body") {
+            body = try bytes_clone(read p.val) else WebError.Oom
+        } else if bytes_eq(read p.key, "category") {
+            category = try bytes_clone(read p.val) else WebError.Oom
+        } else if bytes_eq(read p.key, "website") {
+            website = try bytes_clone(read p.val) else WebError.Oom
+        } else if bytes_eq(read p.key, "votes") {
+            let vsl = try bytes_slice(read p.val, 0, bytes_len(read p.val)) else WebError.BadRequest
+            votes = unwrap_or(slice_parse_int(vsl), -1)
+        } else if bytes_eq(read p.key, "published") {
+            published = bytes_eq(read p.val, "true") or bytes_eq(read p.val, "1")
+        } else if bytes_eq(read p.key, "tags[]") {
+            let tc = try bytes_clone(read p.val) else WebError.Oom
+            _ = try list_push(inout tags, take tc) else WebError.Oom
+        } else if bytes_eq(read p.key, "author[name]") {
+            aname = try bytes_clone(read p.val) else WebError.Oom
+        } else if bytes_eq(read p.key, "author[email]") {
+            aemail = try bytes_clone(read p.val) else WebError.Oom
+        }
+    }
+    let input = CreateArticleInput { title: title, slug: slug, body: body, category: category, website: website, votes: votes, published: published, tags: tags, author: AuthorInput { name: aname, email: aemail } }
+    let v = try validate_create_input(read input)
+    if Validation.fails(read v) {
+        return Validation.to_422_response(read v)
+    }
+    return Web.no_content()
+}
+
+pub fn org_article(
+    req: read Request,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey
+) -> Result(Response, WebError) with Ffi, Entropy, Clock {
+    let org = try Web.path_param(read req, "org")
+    let aid = try Web.path_param_int(read req, "article")
+    let out = OrgArticleResp { org: org, article: aid }
+    let body = try Json.to_json(read out) else WebError.Internal(24)
+    return Web.json_bytes(read body)
+}

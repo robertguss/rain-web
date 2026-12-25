@@ -1,0 +1,367 @@
+module Main
+
+import std.Http
+import std.Json
+import std.Str
+import std.Time
+import rain_sqlite.Sqlite
+import rain_crypto.Vault
+import rain_web.Web
+import rain_web.Db
+import rain_web.Session
+import rain_web.Server
+import rain_web.Validation
+import bootstrap.App
+import database.Migrations
+import models.ArticleModel
+import handlers.Articles
+
+const VALID_CREATE_JSON: Bytes = "{\"title\":\"Benchmarking Rain Web Frameworks\",\"slug\":\"benchmarking-rain-web-frameworks\",\"body\":\"A thorough look at where time and allocations actually go across routing, database queries, models, and validation.\",\"category\":\"engineering\",\"website\":\"https://laravel.com\",\"votes\":42,\"published\":true,\"tags\":[\"rain\",\"performance\",\"laravel\"],\"author\":{\"name\":\"Taylor Otwell\",\"email\":\"taylor@laravel.com\"}}"
+const INVALID_CREATE_JSON: Bytes = "{\"title\":\"No\",\"slug\":\"not a slug!\",\"body\":\"short\",\"category\":\"unknown\",\"website\":\"not-a-url\",\"votes\":-5,\"published\":false,\"tags\":[],\"author\":{\"name\":\"A\",\"email\":\"invalid\"}}"
+const VALID_FORM_BODY: Bytes = "title=Benchmarking+Rain+Web+Frameworks&slug=benchmarking-rain-web-frameworks&body=A+thorough+look+at+where+time+and+allocations+actually+go+across+routing%2C+database+queries%2C+models%2C+and+validation.&category=engineering&website=https%3A%2F%2Flaravel.com&votes=42&published=true&tags%5B%5D=rain&tags%5B%5D=performance&tags%5B%5D=laravel&author%5Bname%5D=Taylor+Otwell&author%5Bemail%5D=taylor%40laravel.com"
+
+fn run_serve(port: Int, db_path: read Bytes) -> Result(Int, WebError) with Net, Clock, Entropy, Ffi {
+    with seed_db = try Db.open_wal(read db_path) {
+        try Migrations.migrate_and_seed(read seed_db, 100)
+    } close Sqlite.close_db(take seed_db)
+    let db_c = try bytes_clone(read db_path) else WebError.Oom
+    let cfg = App.config(take db_c)
+    let rt = try App.build_router()
+    let http_cfg = HttpServerConfig { max_conns: 10000000, max_active_conns: 256, max_reqs_per_conn: 10000000, max_body_bytes: 1048576, accept_timeout_ms: 0, idle_timeout_ms: 30000, read_timeout_ms: 10000, write_timeout_ms: 10000 }
+    with listener = try tcp_listen_addr("127.0.0.1", port) else WebError.Internal(1) {
+        bytes_print("READY")
+        _ = try Server.serve(read listener, http_cfg, read cfg, read rt) else WebError.Internal(2)
+    } close tcp_close_listener(take listener)
+    return ok(0)
+}
+
+fn print_bench_row(name: Slice(static), iters: Int, elapsed_ms: Int, checksum: Int) -> Result(Unit, WebError) {
+    var b = try buf_new(160) else WebError.Oom
+    try buf_append_slice(inout b, str_slice("{\"name\":\"")) else WebError.Oom
+    try buf_append_slice(inout b, name) else WebError.Oom
+    try buf_append_slice(inout b, str_slice("\",\"iters\":")) else WebError.Oom
+    try buf_append_int(inout b, iters) else WebError.Oom
+    try buf_append_slice(inout b, str_slice(",\"elapsed_ms\":")) else WebError.Oom
+    try buf_append_int(inout b, elapsed_ms) else WebError.Oom
+    try buf_append_slice(inout b, str_slice(",\"checksum\":")) else WebError.Oom
+    try buf_append_int(inout b, checksum) else WebError.Oom
+    try buf_push_byte(inout b, '}') else WebError.Oom
+    let sl = try buf_slice(read b, 0, buf_len(read b)) else WebError.Oom
+    slice_print(sl)
+    return ok(())
+}
+
+fn bench_dispatch_loop(
+    name: Slice(static),
+    rt: read Router,
+    cfg: read AppConfig,
+    db: read Db,
+    write_gate: Cown(WriteTicket),
+    key: read SecretKey,
+    method: read Bytes,
+    target: read Bytes,
+    headers: read Bytes,
+    body: read Bytes,
+    expected_status: Int,
+    iters: Int
+) -> Result(Unit, WebError) with Ffi, Entropy, Clock {
+    let t0 = Time.now_mono_ms()
+    var sum = 0
+    var i = 0
+    while i < iters {
+        let mc = try bytes_clone(read method) else WebError.Oom
+        let tc = try bytes_clone(read target) else WebError.Oom
+        let hc = try bytes_clone(read headers) else WebError.Oom
+        let bc = try bytes_clone(read body) else WebError.Oom
+        var req = try Server.build_test_request(take mc, take tc, take hc, take bc)
+        let resp = try Server.dispatch(read rt, read cfg, read db, write_gate, read key, inout req)
+        if resp.status != expected_status {
+            return err(WebError.Internal(resp.status))
+        }
+        sum = sum +% buf_len(read resp.body)
+        i = i +% 1
+    }
+    let dt = Time.elapsed_ms(t0)
+    return print_bench_row(name, iters, dt, sum)
+}
+
+fn run_hotpath() -> Result(Int, WebError) with Ffi, Entropy, Clock {
+    let cfg = App.config(":memory:")
+    let rt = try App.build_router()
+    let raw_key = App.app_key()
+    with sk = try Vault.key_from_slice(raw_key[0 .. 32]) else WebError.Crypto(1) {
+        let init_ticket = Web.new_write_ticket()
+        with cown write_gate = init_ticket {
+            with db = try Db.open_memory() {
+                try Migrations.migrate_and_seed(read db, 100)
+                var sess = try map_new(Bytes, Bytes, 4) else WebError.Oom
+                _ = try map_put(inout sess, "user_id", "1") else WebError.Oom
+                _ = try map_put(inout sess, "_token", "0123456789abcdef0123456789abcdef01234567") else WebError.Oom
+                let cookie_val = try Session.encrypt_session(read sk, read sess)
+                var dash_hdr = try buf_new(256) else WebError.Oom
+                try buf_append_slice(inout dash_hdr, str_slice("Cookie: laravel_session=")) else WebError.Oom
+                try buf_append_bytes(inout dash_hdr, read cookie_val) else WebError.Oom
+                try buf_append_slice(inout dash_hdr, str_slice("\r\nX-Inertia: true\r\nX-Inertia-Version: 1\r\n")) else WebError.Oom
+                let dhsl = try buf_slice(read dash_hdr, 0, buf_len(read dash_hdr)) else WebError.Oom
+                let dash_headers = try bytes_from_slice(dhsl) else WebError.Oom
+                try bench_dispatch_loop(str_slice("routing_static_json"), read rt, read cfg, read db, write_gate, read sk, "GET", "/api/ping", "Accept: application/json\r\n", "", 200, 100000)
+                try bench_dispatch_loop(str_slice("routing_param_constrained"), read rt, read cfg, read db, write_gate, read sk, "GET", "/api/orgs/laravel/articles/42", "Accept: application/json\r\n", "", 200, 100000)
+                try bench_dispatch_loop(str_slice("web_session_ping"), read rt, read cfg, read db, write_gate, read sk, "GET", "/web-ping", "", "", 200, 20000)
+                try bench_dispatch_loop(str_slice("web_inertia_dashboard"), read rt, read cfg, read db, write_gate, read sk, "GET", "/dashboard", read dash_headers, "", 200, 15000)
+                try bench_dispatch_loop(str_slice("e2e_article_show"), read rt, read cfg, read db, write_gate, read sk, "GET", "/api/articles/1", "Accept: application/json\r\n", "", 200, 30000)
+                try bench_dispatch_loop(str_slice("e2e_article_list_relations"), read rt, read cfg, read db, write_gate, read sk, "GET", "/api/articles", "Accept: application/json\r\n", "", 200, 3000)
+                try bench_dispatch_loop(str_slice("e2e_article_paginate"), read rt, read cfg, read db, write_gate, read sk, "GET", "/api/articles-page?page=1&per_page=15", "Accept: application/json\r\n", "", 200, 5000)
+                try bench_dispatch_loop(str_slice("e2e_article_create_invalid"), read rt, read cfg, read db, write_gate, read sk, "POST", "/api/articles", "Content-Type: application/json\r\nAccept: application/json\r\n", read INVALID_CREATE_JSON, 422, 20000)
+                try bench_dispatch_loop(str_slice("e2e_validate_form_valid"), read rt, read cfg, read db, write_gate, read sk, "POST", "/api/validate-form", "Content-Type: application/x-www-form-urlencoded\r\n", read VALID_FORM_BODY, 204, 20000)
+                try bench_dispatch_loop(str_slice("e2e_article_create_valid"), read rt, read cfg, read db, write_gate, read sk, "POST", "/api/articles", "Content-Type: application/json\r\nAccept: application/json\r\n", read VALID_CREATE_JSON, 201, 5000)
+            } close Sqlite.close_db(take db)
+        }
+    } close Vault.close_key(take sk)
+    return ok(0)
+}
+
+fn run_cookie_cmd() -> Result(Int, WebError) with Ffi, Entropy {
+    let raw_key = App.app_key()
+    with sk = try Vault.key_from_slice(raw_key[0 .. 32]) else WebError.Crypto(1) {
+        var sess = try map_new(Bytes, Bytes, 4) else WebError.Oom
+        _ = try map_put(inout sess, "user_id", "1") else WebError.Oom
+        _ = try map_put(inout sess, "_token", "0123456789abcdef0123456789abcdef01234567") else WebError.Oom
+        let cookie_val = try Session.encrypt_session(read sk, read sess)
+        bytes_print(read cookie_val)
+    } close Vault.close_key(take sk)
+    return ok(0)
+}
+
+fn run_route_list() -> Result(Int, WebError) {
+    let rt = try App.build_router()
+    let lines = try Web.route_list(read rt)
+    for ln in read lines {
+        bytes_print(read ln)
+    }
+    return ok(0)
+}
+
+fn run_cli() -> Result(Int, WebError) with Net, Clock, Entropy, Ffi, Env {
+    let argc = args_count()
+    if argc < 2 {
+        return run_route_list()
+    }
+    let cmd = try args_get(1) else WebError.BadRequest
+    if bytes_eq(read cmd, "route:list") {
+        return run_route_list()
+    }
+    if bytes_eq(read cmd, "cookie") {
+        return run_cookie_cmd()
+    }
+    if bytes_eq(read cmd, "hotpath") {
+        return run_hotpath()
+    }
+    if bytes_eq(read cmd, "serve") {
+        var port = 8080
+        var db_path = "/tmp/rain-web-bench.sqlite"
+        if argc >= 3 {
+            let pb = try args_get(2) else WebError.BadRequest
+            let psl = try bytes_slice(read pb, 0, bytes_len(read pb)) else WebError.BadRequest
+            port = try slice_parse_int(psl) else WebError.BadRequest
+        }
+        if argc >= 4 {
+            db_path = try args_get(3) else WebError.BadRequest
+        }
+        return run_serve(port, read db_path)
+    }
+    return err(WebError.BadRequest)
+}
+
+fn main() -> Int {
+    handle Ffi with AuditedFfi {
+        handle Entropy with OsEntropy {
+            handle Clock with OsClock {
+                handle Env with OsEnv {
+                    handle Net with Evented {
+                        match run_cli() {
+                            ok(code) => {
+                                return code
+                            }
+                            err(_) => {
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn has_resp_header(resp: read Response, name: read Bytes, val: read Bytes) -> Bool {
+    for h in read resp.headers {
+        if bytes_eq(read h.name, read name) and bytes_eq(read h.val, read val) {
+            return true
+        }
+    }
+    return false
+}
+
+fn run_feature_suite() -> Result(Unit, WebError) with Ffi, Entropy, Clock {
+    let cfg = App.config(":memory:")
+    let rt = try App.build_router()
+    let raw_key = App.app_key()
+    with sk = try Vault.key_from_slice(raw_key[0 .. 32]) else WebError.Crypto(1) {
+        let init_ticket = Web.new_write_ticket()
+        with cown write_gate = init_ticket {
+            with db = try Db.open_memory() {
+                try Migrations.migrate_and_seed(read db, 20)
+                let url = try Web.route_url(read rt, "articles.show", "42")
+                if not bytes_eq(read url, "/api/articles/42") {
+                    return err(WebError.Internal(101))
+                }
+                var r_ping = try Server.build_test_request("GET", "/api/ping", "Origin: https://app.example.com\r\n", "")
+                let resp_ping = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_ping)
+                if resp_ping.status != 200 {
+                    return err(WebError.Internal(102))
+                }
+                if not has_resp_header(read resp_ping, "X-Content-Type-Options", "nosniff") {
+                    return err(WebError.Internal(120))
+                }
+                if not has_resp_header(read resp_ping, "X-Frame-Options", "SAMEORIGIN") {
+                    return err(WebError.Internal(121))
+                }
+                if not has_resp_header(read resp_ping, "Access-Control-Allow-Origin", "*") {
+                    return err(WebError.Internal(122))
+                }
+                var r_opt = try Server.build_test_request("OPTIONS", "/api/articles", "Origin: https://app.example.com\r\nAccess-Control-Request-Method: POST\r\n", "")
+                let resp_opt = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_opt)
+                if resp_opt.status != 204 {
+                    return err(WebError.Internal(123))
+                }
+                if not has_resp_header(read resp_opt, "Access-Control-Allow-Origin", "*") {
+                    return err(WebError.Internal(124))
+                }
+                var r_org = try Server.build_test_request("GET", "/api/orgs/laravel/articles/42", "", "")
+                let resp_org = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_org)
+                if resp_org.status != 200 {
+                    return err(WebError.Internal(103))
+                }
+                var r_bad_param = try Server.build_test_request("GET", "/api/orgs/laravel/articles/notanumber", "", "")
+                let resp_bad = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_bad_param)
+                if resp_bad.status != 404 {
+                    return err(WebError.Internal(104))
+                }
+                var r_show = try Server.build_test_request("GET", "/api/articles/1", "", "")
+                let resp_show = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_show)
+                if resp_show.status != 200 {
+                    return err(WebError.Internal(105))
+                }
+                var r_list = try Server.build_test_request("GET", "/api/articles", "", "")
+                let resp_list = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_list)
+                if resp_list.status != 200 {
+                    return err(WebError.Internal(106))
+                }
+                let lsl = try buf_slice(read resp_list.body, 0, buf_len(read resp_list.body)) else WebError.Oom
+                if not Str.contains(lsl, str_slice("Taylor Otwell")) or not Str.contains(lsl, str_slice("Great post, comment #3")) {
+                    return err(WebError.Internal(107))
+                }
+                let inv_b = try bytes_clone(read INVALID_CREATE_JSON) else WebError.Oom
+                var r_inv = try Server.build_test_request("POST", "/api/articles", "Content-Type: application/json\r\n", take inv_b)
+                let resp_inv = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_inv)
+                if resp_inv.status != 422 {
+                    return err(WebError.Internal(108))
+                }
+                let isl = try buf_slice(read resp_inv.body, 0, buf_len(read resp_inv.body)) else WebError.Oom
+                if not Str.contains(isl, str_slice("\"errors\"")) or not Str.contains(isl, str_slice("\"author.email\"")) {
+                    return err(WebError.Internal(109))
+                }
+                let val_b = try bytes_clone(read VALID_CREATE_JSON) else WebError.Oom
+                var r_crt = try Server.build_test_request("POST", "/api/articles", "Content-Type: application/json\r\n", take val_b)
+                let resp_crt = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_crt)
+                if resp_crt.status != 201 {
+                    return err(WebError.Internal(110))
+                }
+                var r_readback = try Server.build_test_request("GET", "/api/articles/21", "", "")
+                let resp_rb = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_readback)
+                if resp_rb.status != 200 {
+                    return err(WebError.Internal(125))
+                }
+                let frm_b = try bytes_clone(read VALID_FORM_BODY) else WebError.Oom
+                var r_form = try Server.build_test_request("POST", "/api/validate-form", "Content-Type: application/x-www-form-urlencoded\r\n", take frm_b)
+                let resp_form = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_form)
+                if resp_form.status != 204 {
+                    return err(WebError.Internal(111))
+                }
+                var r_guest = try Server.build_test_request("GET", "/dashboard", "X-Inertia: true\r\nX-Inertia-Version: 1\r\n", "")
+                let resp_guest = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_guest)
+                if resp_guest.status != 403 {
+                    return err(WebError.Internal(112))
+                }
+                let tok = "aabbccddeeff00112233445566778899aabbccdd"
+                var sess = try map_new(Bytes, Bytes, 4) else WebError.Oom
+                _ = try map_put(inout sess, "user_id", "1") else WebError.Oom
+                let tok_c = try bytes_clone(read tok) else WebError.Oom
+                _ = try map_put(inout sess, "_token", take tok_c) else WebError.Oom
+                let cval = try Session.encrypt_session(read sk, read sess)
+                var hdr_nocsrf = try buf_new(256) else WebError.Oom
+                try buf_append_slice(inout hdr_nocsrf, str_slice("Cookie: laravel_session=")) else WebError.Oom
+                try buf_append_bytes(inout hdr_nocsrf, read cval) else WebError.Oom
+                try buf_append_slice(inout hdr_nocsrf, str_slice("\r\n")) else WebError.Oom
+                let hnc_sl = try buf_slice(read hdr_nocsrf, 0, buf_len(read hdr_nocsrf)) else WebError.Oom
+                let hnc_b = try bytes_from_slice(hnc_sl) else WebError.Oom
+                var r_csrf_fail = try Server.build_test_request("POST", "/web-action", take hnc_b, "")
+                let resp_csrf_fail = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_csrf_fail)
+                if resp_csrf_fail.status != 419 {
+                    return err(WebError.Internal(126))
+                }
+                var hdr_csrf = try buf_new(320) else WebError.Oom
+                try buf_append_slice(inout hdr_csrf, str_slice("Cookie: laravel_session=")) else WebError.Oom
+                try buf_append_bytes(inout hdr_csrf, read cval) else WebError.Oom
+                try buf_append_slice(inout hdr_csrf, str_slice("\r\nX-CSRF-TOKEN: ")) else WebError.Oom
+                try buf_append_bytes(inout hdr_csrf, read tok) else WebError.Oom
+                try buf_append_slice(inout hdr_csrf, str_slice("\r\n")) else WebError.Oom
+                let hc_sl = try buf_slice(read hdr_csrf, 0, buf_len(read hdr_csrf)) else WebError.Oom
+                let hc_b = try bytes_from_slice(hc_sl) else WebError.Oom
+                var r_csrf_ok = try Server.build_test_request("POST", "/web-action", take hc_b, "")
+                let resp_csrf_ok = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_csrf_ok)
+                if resp_csrf_ok.status != 200 {
+                    return err(WebError.Internal(127))
+                }
+                var hdr = try buf_new(256) else WebError.Oom
+                try buf_append_slice(inout hdr, str_slice("Cookie: laravel_session=")) else WebError.Oom
+                try buf_append_bytes(inout hdr, read cval) else WebError.Oom
+                try buf_append_slice(inout hdr, str_slice("\r\nX-Inertia: true\r\nX-Inertia-Version: 1\r\n")) else WebError.Oom
+                let hsl = try buf_slice(read hdr, 0, buf_len(read hdr)) else WebError.Oom
+                let hdr_b = try bytes_from_slice(hsl) else WebError.Oom
+                var r_dash = try Server.build_test_request("GET", "/dashboard", take hdr_b, "")
+                let resp_dash = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_dash)
+                if resp_dash.status != 200 {
+                    return err(WebError.Internal(113))
+                }
+                let dsl = try buf_slice(read resp_dash.body, 0, buf_len(read resp_dash.body)) else WebError.Oom
+                if not Str.contains(dsl, str_slice("\"component\":\"Dashboard\"")) {
+                    return err(WebError.Internal(114))
+                }
+                var hdr_old = try buf_new(256) else WebError.Oom
+                try buf_append_slice(inout hdr_old, str_slice("Cookie: laravel_session=")) else WebError.Oom
+                try buf_append_bytes(inout hdr_old, read cval) else WebError.Oom
+                try buf_append_slice(inout hdr_old, str_slice("\r\nX-Inertia: true\r\nX-Inertia-Version: stale\r\n")) else WebError.Oom
+                let hosl = try buf_slice(read hdr_old, 0, buf_len(read hdr_old)) else WebError.Oom
+                let hdro_b = try bytes_from_slice(hosl) else WebError.Oom
+                var r_stale = try Server.build_test_request("GET", "/dashboard", take hdro_b, "")
+                let resp_stale = try Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout r_stale)
+                if resp_stale.status != 409 {
+                    return err(WebError.Internal(115))
+                }
+            } close Sqlite.close_db(take db)
+        }
+    } close Vault.close_key(take sk)
+    return ok(())
+}
+
+test "feature_full_laravel_lifecycle" {
+    handle Ffi with AuditedFfi {
+        handle Entropy with OsEntropy {
+            handle Clock with OsClock {
+                expect(is_ok(run_feature_suite()))
+            }
+        }
+    }
+}

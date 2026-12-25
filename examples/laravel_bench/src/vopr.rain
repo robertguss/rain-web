@@ -1,0 +1,89 @@
+module VoprSuite
+
+import rain_sqlite.Sqlite
+import rain_crypto.Vault
+import rain_web.Web
+import rain_web.Db
+import rain_web.Server
+import bootstrap.App
+import database.Migrations
+
+const SAMPLE_JSON: Bytes = "{\"title\":\"VOPR Fault Resilience\",\"slug\":\"vopr-fault-resilience\",\"body\":\"Testing deterministic OOM injection across routing, SQLite WAL transactions, validation, CSRF, CORS, and AES-256-GCM cookies.\",\"category\":\"engineering\",\"website\":\"https://laravel.com\",\"votes\":7,\"published\":true,\"tags\":[\"rain\",\"vopr\"],\"author\":{\"name\":\"Taylor Otwell\",\"email\":\"taylor@laravel.com\"}}"
+
+test "vopr_http_sqlite_aead_csrf_faults" {
+    handle Ffi with AuditedFfi {
+        handle Entropy with MockEntropy {
+            handle Clock with MockClock {
+                let cfg = App.config(":memory:")
+                let rt = match App.build_router() {
+                    ok(r) => {
+                        yield r
+                    }
+                    err(_) => {
+                        return ok(())
+                    }
+                }
+                let raw_key = App.app_key()
+                match Vault.key_from_slice(raw_key[0 .. 32]) {
+                    ok(k) => {
+                        with sk = k {
+                            let init_ticket = Web.new_write_ticket()
+                            with cown write_gate = init_ticket {
+                                match Db.open_memory() {
+                                    ok(db_v) => {
+                                        with db = db_v {
+                                            if is_ok(Migrations.migrate_and_seed(read db, 5)) {
+                                                match bytes_clone(read SAMPLE_JSON) {
+                                                    ok(vb) => {
+                                                        match Server.build_test_request("POST", "/api/articles", "Origin: https://example.com\r\n", take vb) {
+                                                            ok(req_v) => {
+                                                                var req = req_v
+                                                                _ = Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout req)
+                                                            }
+                                                            err(_) => {
+                                                            }
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                                match Server.build_test_request("GET", "/api/articles", "", "") {
+                                                    ok(req_v) => {
+                                                        var req = req_v
+                                                        _ = Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout req)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                                match Server.build_test_request("GET", "/web-ping", "", "") {
+                                                    ok(req_v) => {
+                                                        var req = req_v
+                                                        _ = Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout req)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                                match Server.build_test_request("POST", "/web-action", "", "") {
+                                                    ok(req_v) => {
+                                                        var req = req_v
+                                                        _ = Server.dispatch(read rt, read cfg, read db, write_gate, read sk, inout req)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            }
+                                        } close Sqlite.close_db(take db)
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                        } close Vault.close_key(take sk)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+        }
+    }
+}

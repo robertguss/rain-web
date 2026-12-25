@@ -1,0 +1,302 @@
+module Validation
+
+import std.Json
+import std.Str
+import std.Url
+import Web
+
+pub struct FieldError {
+    field: Bytes,
+    message: Bytes
+}
+
+pub struct Validator {
+    errors: List(FieldError)
+}
+
+pub fn new_validator() -> Result(Validator, WebError) {
+    let errs = try list_new(FieldError, 16) else WebError.Oom
+    return ok(Validator { errors: errs })
+}
+
+pub fn fail_count(v: read Validator) -> Int {
+    return list_len(read v.errors)
+}
+
+pub fn fails(v: read Validator) -> Bool {
+    return list_len(read v.errors) > 0
+}
+
+pub fn add_error(v: inout Validator, field: Bytes, message: Bytes) -> Result(Unit, WebError) {
+    _ = try list_push(inout v.errors, FieldError { field: field, message: message }) else WebError.Oom
+    return ok(())
+}
+
+pub fn required_str(v: inout Validator, field: Bytes, val: read Bytes) -> Result(Unit, WebError) {
+    let n = bytes_len(read val)
+    if n == 0 {
+        return add_error(inout v, field, "The field is required.")
+    }
+    let sl = try bytes_slice(read val, 0, n) else WebError.Oom
+    let trimmed = Str.trim(sl)
+    if slice_len(trimmed) == 0 {
+        return add_error(inout v, field, "The field is required.")
+    }
+    return ok(())
+}
+
+pub fn min_str(v: inout Validator, field: Bytes, val: read Bytes, min_n: Int) -> Result(Unit, WebError) {
+    let n = bytes_len(read val)
+    if n < min_n {
+        return add_error(inout v, field, "The field is too short.")
+    }
+    return ok(())
+}
+
+pub fn max_str(v: inout Validator, field: Bytes, val: read Bytes, max_n: Int) -> Result(Unit, WebError) {
+    let n = bytes_len(read val)
+    if n > max_n {
+        return add_error(inout v, field, "The field is too long.")
+    }
+    return ok(())
+}
+
+pub fn min_int(v: inout Validator, field: Bytes, val: Int, min_n: Int) -> Result(Unit, WebError) {
+    if val < min_n {
+        return add_error(inout v, field, "The field must be at least the minimum value.")
+    }
+    return ok(())
+}
+
+pub fn max_int(v: inout Validator, field: Bytes, val: Int, max_n: Int) -> Result(Unit, WebError) {
+    if val > max_n {
+        return add_error(inout v, field, "The field must not exceed the maximum value.")
+    }
+    return ok(())
+}
+
+pub fn is_alpha_dash_slice[r](sl: Slice(r)) -> Bool {
+    let n = slice_len(sl)
+    if n == 0 {
+        return false
+    }
+    for i in 0 .. n {
+        let b = sl[i]
+        let is_az = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+        let is_num = b >= '0' and b <= '9'
+        if not (is_az or is_num or b == '-' or b == '_') {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn alpha_dash(v: inout Validator, field: Bytes, val: read Bytes) -> Result(Unit, WebError) {
+    let n = bytes_len(read val)
+    if n == 0 {
+        return ok(())
+    }
+    let sl = try bytes_slice(read val, 0, n) else WebError.Oom
+    if not is_alpha_dash_slice(sl) {
+        return add_error(inout v, field, "The field must only contain letters, numbers, dashes, and underscores.")
+    }
+    return ok(())
+}
+
+pub fn in_four(
+    v: inout Validator,
+    field: Bytes,
+    val: read Bytes,
+    a: Slice(static),
+    b: Slice(static),
+    c: Slice(static),
+    d: Slice(static)
+) -> Result(Unit, WebError) {
+    let sl = try bytes_slice(read val, 0, bytes_len(read val)) else WebError.Oom
+    if slice_eq(sl, a) or slice_eq(sl, b) or slice_eq(sl, c) or slice_eq(sl, d) {
+        return ok(())
+    }
+    return add_error(inout v, field, "The selected field is invalid.")
+}
+
+fn vsub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+pub fn email(v: inout Validator, field: Bytes, val: read Bytes) -> Result(Unit, WebError) {
+    let sl = try bytes_slice(read val, 0, bytes_len(read val)) else WebError.Oom
+    let n = slice_len(sl)
+    if n == 0 {
+        return ok(())
+    }
+    var at_pos = -1
+    var at_count = 0
+    for i in 0 .. n {
+        let ch = sl[i]
+        if ch <= 32 or ch >= 127 {
+            return add_error(inout v, field, "The field must be a valid email address.")
+        }
+        if ch == '@' {
+            at_pos = i
+            at_count = at_count +% 1
+        }
+    }
+    if at_count != 1 or at_pos <= 0 or at_pos >= n -% 3 {
+        return add_error(inout v, field, "The field must be a valid email address.")
+    }
+    var has_dot = false
+    var i = at_pos +% 1
+    while i >= 0 and i < n {
+        if sl[i] == '.' and i > at_pos +% 1 and i < n -% 1 {
+            has_dot = true
+        }
+        i = i +% 1
+    }
+    if not has_dot {
+        return add_error(inout v, field, "The field must be a valid email address.")
+    }
+    return ok(())
+}
+
+pub fn url(v: inout Validator, field: Bytes, val: read Bytes) -> Result(Unit, WebError) {
+    let n = bytes_len(read val)
+    if n == 0 {
+        return ok(())
+    }
+    let sl = try bytes_slice(read val, 0, n) else WebError.Oom
+    let has_http = Str.starts_with(sl, str_slice("http://"))
+    let has_https = Str.starts_with(sl, str_slice("https://"))
+    if not (has_http or has_https) {
+        return add_error(inout v, field, "The field must be a valid URL.")
+    }
+    match Url.parse(sl) {
+        ok(u) => {
+            if slice_len(u.host) == 0 {
+                return add_error(inout v, field, "The field must be a valid URL.")
+            }
+            return ok(())
+        }
+        err(_) => {
+            return add_error(inout v, field, "The field must be a valid URL.")
+        }
+    }
+}
+
+pub fn list_bounds(v: inout Validator, field: Bytes, items: read List(Bytes), min_n: Int, max_n: Int) -> Result(Unit, WebError) {
+    let n = list_len(read items)
+    if n < min_n {
+        return add_error(inout v, field, "The list must contain at least the minimum items.")
+    }
+    if n > max_n {
+        return add_error(inout v, field, "The list must not exceed the maximum items.")
+    }
+    return ok(())
+}
+
+pub fn each_alpha_dash(v: inout Validator, field_prefix: read Bytes, items: read List(Bytes), max_n: Int) -> Result(Unit, WebError) {
+    for i, item in read items {
+        var key = try buf_new(bytes_len(read field_prefix) +% 16) else WebError.Oom
+        try buf_append_bytes(inout key, read field_prefix) else WebError.Oom
+        try buf_push_byte(inout key, '.') else WebError.Oom
+        try buf_append_int(inout key, i) else WebError.Oom
+        let ksl = try buf_slice(read key, 0, buf_len(read key)) else WebError.Oom
+        let fk = try bytes_from_slice(ksl) else WebError.Oom
+        let item_len = bytes_len(read item)
+        if item_len == 0 {
+            try add_error(inout v, take fk, "The tag item is required.")
+        } else if item_len > max_n {
+            try add_error(inout v, take fk, "The tag item is too long.")
+        } else {
+            let isl = try bytes_slice(read item, 0, item_len) else WebError.Oom
+            if not is_alpha_dash_slice(isl) {
+                try add_error(inout v, take fk, "The tag item must be alpha-dash.")
+            }
+        }
+    }
+    return ok(())
+}
+
+fn append_first_message(errs: read List(FieldError), out: inout ByteBuf) -> Result(Unit, WebError) {
+    if list_len(read errs) > 0 {
+        try Json.encode_str(read errs[0].message, inout out) else WebError.Oom
+    } else {
+        try buf_append_slice(inout out, str_slice("\"The given data was invalid.\"")) else WebError.Oom
+    }
+    return ok(())
+}
+
+pub fn to_422_response(v: read Validator) -> Result(Response, WebError) {
+    var out = try buf_new(256) else WebError.Oom
+    try buf_append_slice(inout out, str_slice("{\"message\":")) else WebError.Oom
+    try append_first_message(read v.errors, inout out)
+    try buf_append_slice(inout out, str_slice(",\"errors\":{")) else WebError.Oom
+    for i, fe in read v.errors {
+        if i > 0 {
+            try buf_push_byte(inout out, ',') else WebError.Oom
+        }
+        try Json.encode_str(read fe.field, inout out) else WebError.Oom
+        try buf_append_slice(inout out, str_slice(":[")) else WebError.Oom
+        try Json.encode_str(read fe.message, inout out) else WebError.Oom
+        try buf_push_byte(inout out, ']') else WebError.Oom
+    }
+    try buf_append_slice(inout out, str_slice("}}")) else WebError.Oom
+    return Web.json_buf_status(422, take out)
+}
+
+pub struct FormPair {
+    key: Bytes,
+    val: Bytes
+}
+
+fn decode_form_component[r](raw: Slice(r)) -> Result(Bytes, WebError) {
+    let n = slice_len(raw)
+    var tmp = try buf_new(n +% 1) else WebError.Oom
+    for i in 0 .. n {
+        let ch = raw[i]
+        if ch == '+' {
+            try buf_push_byte(inout tmp, ' ') else WebError.Oom
+        } else {
+            try buf_push_byte(inout tmp, ch) else WebError.Oom
+        }
+    }
+    let tsl = try buf_slice(read tmp, 0, buf_len(read tmp)) else WebError.Oom
+    var out = try buf_new(n +% 1) else WebError.Oom
+    _ = try Url.percent_decode(tsl, inout out) else WebError.BadRequest
+    let osl = try buf_slice(read out, 0, buf_len(read out)) else WebError.Oom
+    let res = try bytes_from_slice(osl) else WebError.Oom
+    return ok(res)
+}
+
+pub fn parse_form_urlencoded(body: read Bytes) -> Result(List(FormPair), WebError) {
+    var pairs = try list_new(FormPair, 16) else WebError.Oom
+    let sl = try bytes_slice(read body, 0, bytes_len(read body)) else WebError.Oom
+    let n = slice_len(sl)
+    var i = 0
+    while i >= 0 and i < n {
+        let start = i
+        while i >= 0 and i < n and sl[i] != '&' {
+            i = i +% 1
+        }
+        let seg = vsub(sl, start, i)
+        let seglen = slice_len(seg)
+        if seglen > 0 {
+            var eq = -1
+            for j in 0 .. seglen {
+                if seg[j] == '=' {
+                    eq = j
+                    break
+                }
+            }
+            if eq > 0 and eq < seglen {
+                let k = try decode_form_component(vsub(seg, 0, eq))
+                let v = try decode_form_component(vsub(seg, eq +% 1, seglen))
+                _ = try list_push(inout pairs, FormPair { key: k, val: v }) else WebError.Oom
+            }
+        }
+        i = i +% 1
+    }
+    return ok(pairs)
+}

@@ -1,0 +1,119 @@
+module Middleware
+
+import std.Http
+import Web
+
+pub fn apply_security_headers(cfg: read AppConfig, resp: inout Response) -> Result(Unit, WebError) {
+    if not cfg.security_headers {
+        return ok(())
+    }
+    try Web.add_header(inout resp, "X-Content-Type-Options", "nosniff")
+    try Web.add_header(inout resp, "X-Frame-Options", "SAMEORIGIN")
+    try Web.add_header(inout resp, "Referrer-Policy", "strict-origin-when-cross-origin")
+    return ok(())
+}
+
+fn origin_allowed[r](origin: Slice(r), allowed: read Bytes) -> Bool {
+    if bytes_eq(read allowed, "*") {
+        return true
+    }
+    return slice_eq_bytes(origin, read allowed)
+}
+
+pub fn handle_cors_preflight(req: read Request, cfg: read AppConfig) -> Result(Response, WebError) {
+    if not cfg.cors.enabled {
+        return err(WebError.NotFound)
+    }
+    if not bytes_eq(read req.method, "OPTIONS") {
+        return err(WebError.NotFound)
+    }
+    let hb = try bytes_slice(read req.headers_block, 0, bytes_len(read req.headers_block)) else WebError.NotFound
+    let origin = try Http.header_get(hb, str_slice("origin")) else WebError.NotFound
+    _ = try Http.header_get(hb, str_slice("access-control-request-method")) else WebError.NotFound
+    if not origin_allowed(origin, read cfg.cors.allowed_origin) {
+        return Web.abort_json(403, str_slice("Origin not allowed"))
+    }
+    var resp = try Web.no_content()
+    let allow_orig = if bytes_eq(read cfg.cors.allowed_origin, "*") {
+        yield "*"
+    } else {
+        yield try bytes_from_slice(origin) else WebError.Oom
+    }
+    let allow_meth = try bytes_clone(read cfg.cors.allowed_methods) else WebError.Oom
+    let allow_hdrs = try bytes_clone(read cfg.cors.allowed_headers) else WebError.Oom
+    let max_age = try bytes_clone(read cfg.cors.max_age) else WebError.Oom
+    try Web.add_header(inout resp, "Access-Control-Allow-Origin", take allow_orig)
+    try Web.add_header(inout resp, "Access-Control-Allow-Methods", take allow_meth)
+    try Web.add_header(inout resp, "Access-Control-Allow-Headers", take allow_hdrs)
+    try Web.add_header(inout resp, "Access-Control-Max-Age", take max_age)
+    try Web.add_header(inout resp, "Vary", "Origin")
+    try apply_security_headers(read cfg, inout resp)
+    return ok(resp)
+}
+
+pub fn apply_cors_headers(req: read Request, cfg: read AppConfig, resp: inout Response) -> Result(Unit, WebError) {
+    if not cfg.cors.enabled {
+        return ok(())
+    }
+    let hlen = bytes_len(read req.headers_block)
+    if hlen == 0 {
+        return ok(())
+    }
+    let hb = try bytes_slice(read req.headers_block, 0, hlen) else WebError.Oom
+    let origin = match Http.header_get(hb, str_slice("origin")) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    if not origin_allowed(origin, read cfg.cors.allowed_origin) {
+        return ok(())
+    }
+    let allow_orig = if bytes_eq(read cfg.cors.allowed_origin, "*") {
+        yield "*"
+    } else {
+        yield try bytes_from_slice(origin) else WebError.Oom
+    }
+    try Web.add_header(inout resp, "Access-Control-Allow-Origin", take allow_orig)
+    try Web.add_header(inout resp, "Vary", "Origin")
+    return ok(())
+}
+
+fn is_safe_method(method: read Bytes) -> Bool {
+    return bytes_eq(read method, "GET") or bytes_eq(read method, "HEAD") or bytes_eq(read method, "OPTIONS")
+}
+
+pub fn verify_csrf(req: read Request, cfg: read AppConfig) -> Result(Unit, WebError) {
+    if not cfg.csrf_enabled or is_safe_method(read req.method) {
+        return ok(())
+    }
+    let expected_len = bytes_len(read req.csrf_token)
+    if expected_len == 0 {
+        return err(WebError.CsrfMismatch)
+    }
+    let expected_sl = try bytes_slice(read req.csrf_token, 0, expected_len) else WebError.CsrfMismatch
+    let hb = try bytes_slice(read req.headers_block, 0, bytes_len(read req.headers_block)) else WebError.CsrfMismatch
+    match Http.header_get(hb, str_slice("x-csrf-token")) {
+        ok(provided) => {
+            if slice_ct_eq(provided, expected_sl) {
+                return ok(())
+            }
+            return err(WebError.CsrfMismatch)
+        }
+        err(_) => {
+        }
+    }
+    match Http.header_get(hb, str_slice("x-xsrf-token")) {
+        ok(provided) => {
+            if slice_ct_eq(provided, expected_sl) {
+                return ok(())
+            }
+            return err(WebError.CsrfMismatch)
+        }
+        err(_) => {
+            return err(WebError.CsrfMismatch)
+        }
+    }
+}

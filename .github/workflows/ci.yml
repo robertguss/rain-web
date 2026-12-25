@@ -1,0 +1,54 @@
+name: rain-web CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v0.*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-linux
+          - os: macos-latest
+            target: aarch64-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3 curl
+
+      - name: Install Rain v0.13.0
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VER="v0.13.0"
+          mkdir -p "$HOME/.local"
+          curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/rain-${VER}-${TARGET}.tar.gz"
+          curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/SHA256SUMS.txt"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum --ignore-missing -c SHA256SUMS.txt
+          else
+            grep "rain-${VER}-${TARGET}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+          fi
+          tar -xzf "rain-${VER}-${TARGET}.tar.gz" -C "$HOME/.local" --strip-components=1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          rm -f "rain-${VER}-${TARGET}.tar.gz" SHA256SUMS.txt
+
+      - name: Run 6-gate rain-web verification suite
+        env:
+          RAIN_CC: clang
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          rain version
+          python3 -B tests/run_tests.py

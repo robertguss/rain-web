@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+*.dylib
+*.wasm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+target/
+benchmarks/bin/
+benchmarks/upstream/
+benchmarks/results.json

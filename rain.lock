@@ -1,0 +1,11 @@
+version = 1
+
+[[package]]
+name = "rain_crypto"
+source = "git:https://github.com/robertguss/rain-crypto.git#09c3a286458e4f89e291773e9437602316175563"
+sha256 = "6406f7d18f7ad4800c4e6f386ea9a6d416b403973d57477b4cb2c416de5be0e4"
+
+[[package]]
+name = "rain_sqlite"
+source = "git:https://github.com/robertguss/rain-sqlite.git#b8b672acbc2ace23d3d87e4edda8317ee1bea0f7"
+sha256 = "5e005c88ec1929a44228e1279256d7a21dc7eb523c363832d4586331e47b20e9"

@@ -1,0 +1,90 @@
+module Migrations
+
+import rain_sqlite.Sqlite
+import rain_web.Web
+import rain_web.Db
+
+pub fn all() -> Result(List(Migration), WebError) {
+    var ms = try list_new(Migration, 4) else WebError.Oom
+    let m1 = Migration { name: "2026_12_01_000001_create_bench_tables", sql: "CREATE TABLE bench_users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE bench_articles (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, title TEXT NOT NULL, slug TEXT NOT NULL, body TEXT NOT NULL, votes INTEGER NOT NULL, published INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE bench_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, article_id INTEGER NOT NULL, user_id INTEGER NOT NULL, body TEXT NOT NULL, approved INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE INDEX bench_articles_published_idx ON bench_articles (published); CREATE INDEX bench_comments_article_id_idx ON bench_comments (article_id);" }
+    _ = try list_push(inout ms, take m1) else WebError.Oom
+    return ok(ms)
+}
+
+pub fn migrate_and_seed(db: read Db, article_count: Int) -> Result(Unit, WebError) with Ffi {
+    let ms = try all()
+    _ = try Db.run_migrations(read db, read ms)
+    var existing = 0
+    with q = try Sqlite.prepare(read db, "SELECT COUNT(*) FROM bench_articles") else WebError.Database(30) {
+        if try Sqlite.step(read q) else WebError.Database(31) {
+            existing = Sqlite.col_int(read q, 0)
+        }
+    } close Sqlite.finalize(take q)
+    if existing > 0 or article_count <= 0 {
+        return ok(())
+    }
+    let ts = "2026-12-24T00:00:00Z"
+    var tx = try Sqlite.begin_immediate(read db) else WebError.Database(32)
+    errdefer Sqlite.rollback(take tx)
+    with uins = try Sqlite.prepare(read db, "INSERT INTO bench_users (name, email, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)") else WebError.Database(33) {
+        try Sqlite.bind_text(read uins, 1, "Taylor Otwell") else WebError.Database(34)
+        try Sqlite.bind_text(read uins, 2, "taylor@laravel.com") else WebError.Database(35)
+        try Sqlite.bind_text(read uins, 3, read ts) else WebError.Database(36)
+        try Sqlite.bind_text(read uins, 4, read ts) else WebError.Database(37)
+        _ = try Sqlite.step(read uins) else WebError.Database(38)
+    } close Sqlite.finalize(take uins)
+    let user_id = Sqlite.last_insert_rowid(read db)
+    with ains = try Sqlite.prepare(read db, "INSERT INTO bench_articles (user_id, title, slug, body, votes, published, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)") else WebError.Database(39) {
+        with cins = try Sqlite.prepare(read db, "INSERT INTO bench_comments (article_id, user_id, body, approved, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)") else WebError.Database(40) {
+            var i = 0
+            while i < article_count {
+                let n = i +% 1
+                var tbuf = try buf_new(48) else WebError.Oom
+                try buf_append_slice(inout tbuf, str_slice("Performance Engineering in Rain #")) else WebError.Oom
+                try buf_append_int(inout tbuf, n) else WebError.Oom
+                let tsl = try buf_slice(read tbuf, 0, buf_len(read tbuf)) else WebError.Oom
+                let title = try bytes_from_slice(tsl) else WebError.Oom
+                var sbuf = try buf_new(32) else WebError.Oom
+                try buf_append_slice(inout sbuf, str_slice("perf-rain-")) else WebError.Oom
+                try buf_append_int(inout sbuf, n) else WebError.Oom
+                let ssl = try buf_slice(read sbuf, 0, buf_len(read sbuf)) else WebError.Oom
+                let slug = try bytes_from_slice(ssl) else WebError.Oom
+                try Sqlite.reset(read ains) else WebError.Database(41)
+                try Sqlite.clear_bindings(read ains) else WebError.Database(42)
+                try Sqlite.bind_int(read ains, 1, user_id) else WebError.Database(43)
+                try Sqlite.bind_text(read ains, 2, read title) else WebError.Database(44)
+                try Sqlite.bind_text(read ains, 3, read slug) else WebError.Database(45)
+                try Sqlite.bind_text(read ains, 4, "Measuring and optimizing routing, database queries, models, and validation across the request lifecycle.") else WebError.Database(46)
+                try Sqlite.bind_int(read ains, 5, 10 +% i) else WebError.Database(47)
+                try Sqlite.bind_int(read ains, 6, 1) else WebError.Database(48)
+                try Sqlite.bind_text(read ains, 7, read ts) else WebError.Database(49)
+                try Sqlite.bind_text(read ains, 8, read ts) else WebError.Database(50)
+                _ = try Sqlite.step(read ains) else WebError.Database(51)
+                let aid = Sqlite.last_insert_rowid(read db)
+                if i >= article_count -% 10 {
+                    var j = 0
+                    while j < 3 {
+                        var cbuf = try buf_new(40) else WebError.Oom
+                        try buf_append_slice(inout cbuf, str_slice("Great post, comment #")) else WebError.Oom
+                        try buf_append_int(inout cbuf, j +% 1) else WebError.Oom
+                        let csl = try buf_slice(read cbuf, 0, buf_len(read cbuf)) else WebError.Oom
+                        let cbody = try bytes_from_slice(csl) else WebError.Oom
+                        try Sqlite.reset(read cins) else WebError.Database(52)
+                        try Sqlite.clear_bindings(read cins) else WebError.Database(53)
+                        try Sqlite.bind_int(read cins, 1, aid) else WebError.Database(54)
+                        try Sqlite.bind_int(read cins, 2, user_id) else WebError.Database(55)
+                        try Sqlite.bind_text(read cins, 3, read cbody) else WebError.Database(56)
+                        try Sqlite.bind_int(read cins, 4, 1) else WebError.Database(57)
+                        try Sqlite.bind_text(read cins, 5, read ts) else WebError.Database(58)
+                        try Sqlite.bind_text(read cins, 6, read ts) else WebError.Database(59)
+                        _ = try Sqlite.step(read cins) else WebError.Database(60)
+                        j = j +% 1
+                    }
+                }
+                i = i +% 1
+            }
+        } close Sqlite.finalize(take cins)
+    } close Sqlite.finalize(take ains)
+    try Sqlite.commit(take tx) else WebError.Database(61)
+    return ok(())
+}

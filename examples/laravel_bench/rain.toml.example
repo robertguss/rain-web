@@ -1,0 +1,9 @@
+[package]
+name = "laravel_bench"
+version = "0.1.0"
+src_dir = "src"
+
+[dependencies]
+rain_web = { git = "https://github.com/robertguss/rain-web.git", rev = "<40-hex-commit-sha>" }
+rain_sqlite = { git = "https://github.com/robertguss/rain-sqlite.git", rev = "b8b672acbc2ace23d3d87e4edda8317ee1bea0f7" }
+rain_crypto = { git = "https://github.com/robertguss/rain-crypto.git", rev = "09c3a286458e4f89e291773e9437602316175563" }

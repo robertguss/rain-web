@@ -1,0 +1,192 @@
+module Session
+
+import std.Base64
+import std.Crypto
+import std.Http
+import std.Json
+import std.Str
+import rain_crypto.Vault
+import Web
+
+pub const SESSION_COOKIE_NAME: Bytes = "laravel_session"
+pub const XSRF_COOKIE_NAME: Bytes = "XSRF-TOKEN"
+
+fn csub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+pub fn parse_cookies(headers_block: read Bytes) -> Result(Map(Bytes, Bytes), WebError) {
+    var cookies = try map_new(Bytes, Bytes, 8) else WebError.Oom
+    let hlen = bytes_len(read headers_block)
+    if hlen == 0 {
+        return ok(cookies)
+    }
+    let hb = try bytes_slice(read headers_block, 0, hlen) else WebError.Oom
+    let raw = match Http.header_get(hb, str_slice("cookie")) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(cookies)
+        }
+    }
+    let n = slice_len(raw)
+    var i = 0
+    while i >= 0 and i < n {
+        let start = i
+        while i >= 0 and i < n and raw[i] != ';' {
+            i = i +% 1
+        }
+        let part = Str.trim(csub(raw, start, i))
+        let plen = slice_len(part)
+        var eq = -1
+        for j in 0 .. plen {
+            if part[j] == '=' {
+                eq = j
+                break
+            }
+        }
+        if eq > 0 and eq < plen {
+            let k = Str.trim(csub(part, 0, eq))
+            let v = Str.trim(csub(part, eq +% 1, plen))
+            let kb = try bytes_from_slice(k) else WebError.Oom
+            let vb = try bytes_from_slice(v) else WebError.Oom
+            _ = try map_put(inout cookies, read kb, take vb) else WebError.Oom
+        }
+        i = i +% 1
+    }
+    return ok(cookies)
+}
+
+fn generate_csrf_token() -> Result(Bytes, WebError) with Entropy {
+    let raw = try Vault.random_bytes(20) else WebError.Crypto(10)
+    let rsl = try bytes_slice(read raw, 0, bytes_len(read raw)) else WebError.Oom
+    var hex = try buf_new(40) else WebError.Oom
+    let digits = str_slice("0123456789abcdef")
+    let n = slice_len(rsl)
+    for i in 0 .. n {
+        let b = rsl[i]
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        try buf_push_byte(inout hex, digits[hi]) else WebError.Oom
+        try buf_push_byte(inout hex, digits[lo]) else WebError.Oom
+    }
+    let hsl = try buf_slice(read hex, 0, buf_len(read hex)) else WebError.Oom
+    let out = try bytes_from_slice(hsl) else WebError.Oom
+    return ok(out)
+}
+
+pub fn encrypt_session(
+    key: read SecretKey,
+    data: read Map(Bytes, Bytes)
+) -> Result(Bytes, WebError) with Entropy, Ffi {
+    let payload = try Json.to_json(read data) else WebError.Internal(10)
+    let psl = try bytes_slice(read payload, 0, bytes_len(read payload)) else WebError.Oom
+    let sealed = try Vault.aes256_gcm_seal_random(read key, str_slice("laravel_session"), psl) else WebError.Crypto(1)
+    let ssl = try bytes_slice(read sealed, 0, bytes_len(read sealed)) else WebError.Oom
+    var b64 = try buf_new(bytes_len(read sealed) *% 2 +% 8) else WebError.Oom
+    _ = try Base64.encode_url(ssl, inout b64) else WebError.Crypto(2)
+    let bsl = try buf_slice(read b64, 0, buf_len(read b64)) else WebError.Oom
+    let res = try bytes_from_slice(bsl) else WebError.Oom
+    return ok(res)
+}
+
+pub fn decrypt_session(
+    key: read SecretKey,
+    cookie_val: read Bytes
+) -> Result(Map(Bytes, Bytes), WebError) with Ffi {
+    let csl = try bytes_slice(read cookie_val, 0, bytes_len(read cookie_val)) else WebError.Oom
+    var raw = try buf_new(bytes_len(read cookie_val) +% 8) else WebError.Oom
+    _ = try Base64.decode_url(csl, inout raw) else WebError.Crypto(3)
+    let rsl = try buf_slice(read raw, 0, buf_len(read raw)) else WebError.Oom
+    let plain = try Vault.aes256_gcm_open_random(read key, str_slice("laravel_session"), rsl) else WebError.Crypto(4)
+    let psl = try bytes_slice(read plain, 0, bytes_len(read plain)) else WebError.Oom
+    let res = try Json.from_json(Map(Bytes, Bytes), psl) else WebError.Crypto(5)
+    return ok(res)
+}
+
+pub fn start_web_session(
+    req: inout Request,
+    key: read SecretKey
+) -> Result(Unit, WebError) with Entropy, Ffi {
+    req.cookies = try parse_cookies(read req.headers_block)
+    match map_get(read req.cookies, read SESSION_COOKIE_NAME) {
+        ok(cookie_val) => {
+            match decrypt_session(read key, read cookie_val) {
+                ok(sess) => {
+                    match map_get(read sess, "user_id") {
+                        ok(uid_b) => {
+                            let usl = try bytes_slice(read uid_b, 0, bytes_len(read uid_b)) else WebError.Oom
+                            match slice_parse_int(usl) {
+                                ok(uid) => {
+                                    req.auth_user_id = uid
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    req.session = sess
+                }
+                err(_) => {
+                    req.session_dirty = true
+                }
+            }
+        }
+        err(_) => {
+            req.session_dirty = true
+        }
+    }
+    match map_get(read req.session, "_token") {
+        ok(tok) => {
+            req.csrf_token = tok
+        }
+        err(_) => {
+            let tok = try generate_csrf_token()
+            let tok_copy = try bytes_clone(read tok) else WebError.Oom
+            _ = try map_put(inout req.session, "_token", take tok_copy) else WebError.Oom
+            req.csrf_token = tok
+            req.session_dirty = true
+        }
+    }
+    return ok(())
+}
+
+pub fn finish_web_session(
+    req: read Request,
+    resp: inout Response,
+    key: read SecretKey
+) -> Result(Unit, WebError) with Entropy, Ffi {
+    let sealed = try encrypt_session(read key, read req.session)
+    var hdr = try buf_new(bytes_len(read sealed) +% 64) else WebError.Oom
+    try buf_append_bytes(inout hdr, read SESSION_COOKIE_NAME) else WebError.Oom
+    try buf_push_byte(inout hdr, '=') else WebError.Oom
+    try buf_append_bytes(inout hdr, read sealed) else WebError.Oom
+    try buf_append_slice(inout hdr, str_slice("; Path=/; HttpOnly; SameSite=Lax")) else WebError.Oom
+    let hsl = try buf_slice(read hdr, 0, buf_len(read hdr)) else WebError.Oom
+    let hval = try bytes_from_slice(hsl) else WebError.Oom
+    try Web.add_header(inout resp, "Set-Cookie", take hval)
+    if bytes_len(read req.csrf_token) > 0 {
+        var xhdr = try buf_new(bytes_len(read req.csrf_token) +% 48) else WebError.Oom
+        try buf_append_bytes(inout xhdr, read XSRF_COOKIE_NAME) else WebError.Oom
+        try buf_push_byte(inout xhdr, '=') else WebError.Oom
+        try buf_append_bytes(inout xhdr, read req.csrf_token) else WebError.Oom
+        try buf_append_slice(inout xhdr, str_slice("; Path=/; SameSite=Lax")) else WebError.Oom
+        let xsl = try buf_slice(read xhdr, 0, buf_len(read xhdr)) else WebError.Oom
+        let xval = try bytes_from_slice(xsl) else WebError.Oom
+        try Web.add_header(inout resp, "Set-Cookie", take xval)
+    }
+    return ok(())
+}
+
+pub fn authorize(allowed: Bool) -> Result(Unit, WebError) {
+    if not allowed {
+        return err(WebError.Forbidden)
+    }
+    return ok(())
+}

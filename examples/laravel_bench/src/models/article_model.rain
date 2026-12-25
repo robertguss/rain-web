@@ -1,0 +1,300 @@
+module ArticleModel
+
+import std.Json
+import std.Time
+import rain_sqlite.Sqlite
+import rain_web.Web
+import rain_web.Db
+
+derive(Clone, Json)
+pub struct User {
+    id: Int,
+    name: Bytes,
+    email: Bytes,
+    created_at: Bytes,
+    updated_at: Bytes
+}
+
+derive(Clone, Json)
+pub struct Comment {
+    id: Int,
+    article_id: Int,
+    user_id: Int,
+    body: Bytes,
+    approved: Bool,
+    created_at: Bytes,
+    updated_at: Bytes
+}
+
+derive(Clone, Json)
+pub struct Article {
+    id: Int,
+    user_id: Int,
+    title: Bytes,
+    slug: Bytes,
+    body: Bytes,
+    votes: Int,
+    published: Bool,
+    created_at: Bytes,
+    updated_at: Bytes
+}
+
+derive(Clone, Json)
+pub struct ArticleWithRelations {
+    id: Int,
+    user_id: Int,
+    title: Bytes,
+    slug: Bytes,
+    body: Bytes,
+    votes: Int,
+    published: Bool,
+    created_at: Bytes,
+    updated_at: Bytes,
+    user: User,
+    comments: List(Comment)
+}
+
+derive(Clone, Json)
+pub struct ArticlePage {
+    data: List(Article),
+    meta: PageMeta
+}
+
+pub fn can_view_dashboard(auth_user_id: Int) -> Bool {
+    return auth_user_id > 0
+}
+
+fn scan_user(stmt: read Stmt) -> Result(User, WebError) with Ffi {
+    let id = Sqlite.col_int(read stmt, 0)
+    let name = try Sqlite.col_text_bytes(read stmt, 1) else WebError.Database(70)
+    let email = try Sqlite.col_text_bytes(read stmt, 2) else WebError.Database(71)
+    let created_at = try Sqlite.col_text_bytes(read stmt, 3) else WebError.Database(72)
+    let updated_at = try Sqlite.col_text_bytes(read stmt, 4) else WebError.Database(73)
+    return ok(User { id: id, name: name, email: email, created_at: created_at, updated_at: updated_at })
+}
+
+fn scan_comment(stmt: read Stmt) -> Result(Comment, WebError) with Ffi {
+    let id = Sqlite.col_int(read stmt, 0)
+    let article_id = Sqlite.col_int(read stmt, 1)
+    let user_id = Sqlite.col_int(read stmt, 2)
+    let body = try Sqlite.col_text_bytes(read stmt, 3) else WebError.Database(74)
+    let approved = Sqlite.col_int(read stmt, 4) != 0
+    let created_at = try Sqlite.col_text_bytes(read stmt, 5) else WebError.Database(75)
+    let updated_at = try Sqlite.col_text_bytes(read stmt, 6) else WebError.Database(76)
+    return ok(Comment { id: id, article_id: article_id, user_id: user_id, body: body, approved: approved, created_at: created_at, updated_at: updated_at })
+}
+
+fn scan_article(stmt: read Stmt) -> Result(Article, WebError) with Ffi {
+    let id = Sqlite.col_int(read stmt, 0)
+    let user_id = Sqlite.col_int(read stmt, 1)
+    let title = try Sqlite.col_text_bytes(read stmt, 2) else WebError.Database(77)
+    let slug = try Sqlite.col_text_bytes(read stmt, 3) else WebError.Database(78)
+    let body = try Sqlite.col_text_bytes(read stmt, 4) else WebError.Database(79)
+    let votes = Sqlite.col_int(read stmt, 5)
+    let published = Sqlite.col_int(read stmt, 6) != 0
+    let created_at = try Sqlite.col_text_bytes(read stmt, 7) else WebError.Database(80)
+    let updated_at = try Sqlite.col_text_bytes(read stmt, 8) else WebError.Database(81)
+    return ok(Article { id: id, user_id: user_id, title: title, slug: slug, body: body, votes: votes, published: published, created_at: created_at, updated_at: updated_at })
+}
+
+pub fn find(db: read Db, id: Int) -> Result(Article, WebError) with Ffi {
+    with q = try Sqlite.prepare(read db, "SELECT id, user_id, title, slug, body, votes, published, created_at, updated_at FROM bench_articles WHERE id = ?1 LIMIT 1") else WebError.Database(82) {
+        try Sqlite.bind_int(read q, 1, id) else WebError.Database(83)
+        if not (try Sqlite.step(read q) else WebError.Database(84)) {
+            return err(WebError.NotFound)
+        }
+        return scan_article(read q)
+    } close Sqlite.finalize(take q)
+}
+
+pub fn count_articles(db: read Db) -> Result(Int, WebError) with Ffi {
+    var count = 0
+    with q = try Sqlite.prepare(read db, "SELECT COUNT(*) FROM bench_articles") else WebError.Database(120) {
+        if try Sqlite.step(read q) else WebError.Database(121) {
+            count = Sqlite.col_int(read q, 0)
+        }
+    } close Sqlite.finalize(take q)
+    return ok(count)
+}
+
+pub fn paginate(db: read Db, page: Int, per_page: Int) -> Result(ArticlePage, WebError) with Ffi {
+    let total = try count_articles(read db)
+    let meta = Db.page_meta(total, page, per_page)
+    let off = (meta.current_page -% 1) *% meta.per_page
+    var items = try list_new(Article, meta.per_page) else WebError.Oom
+    with q = try Sqlite.prepare(read db, "SELECT id, user_id, title, slug, body, votes, published, created_at, updated_at FROM bench_articles ORDER BY id ASC LIMIT ?1 OFFSET ?2") else WebError.Database(90) {
+        try Sqlite.bind_int(read q, 1, meta.per_page) else WebError.Database(91)
+        try Sqlite.bind_int(read q, 2, off) else WebError.Database(92)
+        while try Sqlite.step(read q) else WebError.Database(93) {
+            let a = try scan_article(read q)
+            _ = try list_push(inout items, take a) else WebError.Oom
+        }
+    } close Sqlite.finalize(take q)
+    return ok(ArticlePage { data: items, meta: meta })
+}
+
+fn load_users_map(db: read Db, uids: read List(Int)) -> Result(Map(Int, User), WebError) with Ffi {
+    var users = try map_new(Int, User, 8) else WebError.Oom
+    if list_len(read uids) == 0 {
+        return ok(users)
+    }
+    var qb = try Db.table("bench_users")
+    try Db.select_col(inout qb, "id")
+    try Db.select_col(inout qb, "name")
+    try Db.select_col(inout qb, "email")
+    try Db.select_col(inout qb, "created_at")
+    try Db.select_col(inout qb, "updated_at")
+    let uids_copy = try Clone.clone(read uids) else WebError.Oom
+    try Db.where_in_ints(inout qb, "id", take uids_copy)
+    let compiled = try Db.to_sql(read qb)
+    with q = try Sqlite.prepare(read db, read compiled.sql) else WebError.Database(94) {
+        try Db.bind_all(read q, read compiled.params)
+        while try Sqlite.step(read q) else WebError.Database(95) {
+            let u = try scan_user(read q)
+            let uid = u.id
+            _ = try map_put(inout users, uid, take u) else WebError.Oom
+        }
+    } close Sqlite.finalize(take q)
+    return ok(users)
+}
+
+fn push_comment_to_bucket(
+    buckets: inout Map(Int, List(Comment)),
+    aid: Int,
+    c: take Comment
+) -> Result(Unit, WebError) {
+    var lst = match map_remove(inout buckets, aid) {
+        ok(existing) => {
+            yield existing
+        }
+        err(_) => {
+            yield try list_new(Comment, 4) else WebError.Oom
+        }
+    }
+    _ = try list_push(inout lst, take c) else WebError.Oom
+    _ = try map_put(inout buckets, aid, take lst) else WebError.Oom
+    return ok(())
+}
+
+fn load_comments_map(db: read Db, aids: read List(Int)) -> Result(Map(Int, List(Comment)), WebError) with Ffi {
+    var buckets = try map_new(Int, List(Comment), 16) else WebError.Oom
+    if list_len(read aids) == 0 {
+        return ok(buckets)
+    }
+    var qb = try Db.table("bench_comments")
+    try Db.select_col(inout qb, "id")
+    try Db.select_col(inout qb, "article_id")
+    try Db.select_col(inout qb, "user_id")
+    try Db.select_col(inout qb, "body")
+    try Db.select_col(inout qb, "approved")
+    try Db.select_col(inout qb, "created_at")
+    try Db.select_col(inout qb, "updated_at")
+    let aids_copy = try Clone.clone(read aids) else WebError.Oom
+    try Db.where_in_ints(inout qb, "article_id", take aids_copy)
+    Db.order_by_asc(inout qb, "id")
+    let compiled = try Db.to_sql(read qb)
+    with q = try Sqlite.prepare(read db, read compiled.sql) else WebError.Database(96) {
+        try Db.bind_all(read q, read compiled.params)
+        while try Sqlite.step(read q) else WebError.Database(97) {
+            let c = try scan_comment(read q)
+            let aid = c.article_id
+            try push_comment_to_bucket(inout buckets, aid, take c)
+        }
+    } close Sqlite.finalize(take q)
+    return ok(buckets)
+}
+
+pub fn list_published_with_relations(db: read Db, limit_n: Int) -> Result(List(ArticleWithRelations), WebError) with Ffi {
+    var articles = try list_new(Article, limit_n) else WebError.Oom
+    var aids = try list_new(Int, limit_n) else WebError.Oom
+    var uids = try list_new(Int, 8) else WebError.Oom
+    var uid_set = try set_new(Int, 8) else WebError.Oom
+    with q = try Sqlite.prepare(read db, "SELECT id, user_id, title, slug, body, votes, published, created_at, updated_at FROM bench_articles WHERE published = 1 ORDER BY id DESC LIMIT ?1") else WebError.Database(98) {
+        try Sqlite.bind_int(read q, 1, limit_n) else WebError.Database(99)
+        while try Sqlite.step(read q) else WebError.Database(100) {
+            let a = try scan_article(read q)
+            let aid = a.id
+            let uid = a.user_id
+            _ = try list_push(inout aids, aid) else WebError.Oom
+            if not set_has(read uid_set, uid) {
+                _ = try set_add(inout uid_set, uid) else WebError.Oom
+                _ = try list_push(inout uids, uid) else WebError.Oom
+            }
+            _ = try list_push(inout articles, take a) else WebError.Oom
+        }
+    } close Sqlite.finalize(take q)
+    let users_map = try load_users_map(read db, read uids)
+    var comments_map = try load_comments_map(read db, read aids)
+    var out = try list_new(ArticleWithRelations, list_len(read articles)) else WebError.Oom
+    for a in read articles {
+        let u = match map_with(read users_map, a.user_id, |ur: read User| => Clone.clone(read ur)) {
+            ok(cloned_res) => {
+                yield try cloned_res else WebError.Oom
+            }
+            err(_) => {
+                yield User { id: 0, name: "", email: "", created_at: "", updated_at: "" }
+            }
+        }
+        let comms = match map_remove(inout comments_map, a.id) {
+            ok(cs) => {
+                yield cs
+            }
+            err(_) => {
+                yield try list_new(Comment, 1) else WebError.Oom
+            }
+        }
+        let title_c = try bytes_clone(read a.title) else WebError.Oom
+        let slug_c = try bytes_clone(read a.slug) else WebError.Oom
+        let body_c = try bytes_clone(read a.body) else WebError.Oom
+        let ca_c = try bytes_clone(read a.created_at) else WebError.Oom
+        let ua_c = try bytes_clone(read a.updated_at) else WebError.Oom
+        let full = ArticleWithRelations { id: a.id, user_id: a.user_id, title: title_c, slug: slug_c, body: body_c, votes: a.votes, published: a.published, created_at: ca_c, updated_at: ua_c, user: u, comments: comms }
+        _ = try list_push(inout out, take full) else WebError.Oom
+    }
+    return ok(out)
+}
+
+pub fn create(
+    db: read Db,
+    user_id: Int,
+    title: read Bytes,
+    slug: read Bytes,
+    body: read Bytes,
+    votes: Int,
+    published: Bool
+) -> Result(Article, WebError) with Ffi, Clock {
+    let now_ms = Time.now_utc_ms()
+    let ts = match Time.format_rfc3339(now_ms) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            yield "2026-12-24T00:00:00Z"
+        }
+    }
+    let pub_int = if published {
+        yield 1
+    } else {
+        yield 0
+    }
+    var tx = try Sqlite.begin_immediate(read db) else WebError.Database(101)
+    errdefer Sqlite.rollback(take tx)
+    with ins = try Sqlite.prepare(read db, "INSERT INTO bench_articles (user_id, title, slug, body, votes, published, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)") else WebError.Database(102) {
+        try Sqlite.bind_int(read ins, 1, user_id) else WebError.Database(103)
+        try Sqlite.bind_text(read ins, 2, read title) else WebError.Database(104)
+        try Sqlite.bind_text(read ins, 3, read slug) else WebError.Database(105)
+        try Sqlite.bind_text(read ins, 4, read body) else WebError.Database(106)
+        try Sqlite.bind_int(read ins, 5, votes) else WebError.Database(107)
+        try Sqlite.bind_int(read ins, 6, pub_int) else WebError.Database(108)
+        try Sqlite.bind_text(read ins, 7, read ts) else WebError.Database(109)
+        try Sqlite.bind_text(read ins, 8, read ts) else WebError.Database(110)
+        _ = try Sqlite.step(read ins) else WebError.Database(111)
+    } close Sqlite.finalize(take ins)
+    let id = Sqlite.last_insert_rowid(read db)
+    try Sqlite.commit(take tx) else WebError.Database(112)
+    let tc = try bytes_clone(read title) else WebError.Oom
+    let sc = try bytes_clone(read slug) else WebError.Oom
+    let bc = try bytes_clone(read body) else WebError.Oom
+    let uac = try bytes_clone(read ts) else WebError.Oom
+    return ok(Article { id: id, user_id: user_id, title: tc, slug: sc, body: bc, votes: votes, published: published, created_at: ts, updated_at: uac })
+}
